@@ -1,0 +1,175 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+var (
+	ErrActiveSession = errors.New("a session is already active")
+	ErrNoActive      = errors.New("no active session")
+)
+
+type Session struct {
+	ID        int64
+	Name      string
+	StartedAt time.Time
+	EndsAt    time.Time
+	StoppedAt *time.Time
+}
+
+type Note struct {
+	ID        int64
+	SessionID int64
+	CreatedAt time.Time
+	Body      string
+}
+
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS sessions (
+	id         INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL CHECK(name <> ''),
+	started_at INTEGER NOT NULL,
+	ends_at    INTEGER NOT NULL,
+	stopped_at INTEGER NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_session
+	ON sessions((stopped_at IS NULL)) WHERE stopped_at IS NULL;
+CREATE TABLE IF NOT EXISTS notes (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id INTEGER NOT NULL REFERENCES sessions(id),
+	created_at INTEGER NOT NULL,
+	body       TEXT NOT NULL CHECK(body <> '')
+);
+CREATE INDEX IF NOT EXISTS notes_by_session ON notes(session_id, id);
+`
+
+const sessionCols = `id, name, started_at, ends_at, stopped_at`
+
+const sqliteConstraintUnique = 2067
+
+var pathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
+func Open(path string) (*Store, error) {
+	dsn := "file:" + pathEscaper.Replace(path) +
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) Start(name string, d time.Duration, now time.Time) (Session, error) {
+	row := s.db.QueryRow(
+		`INSERT INTO sessions(name, started_at, ends_at) VALUES (?, ?, ?) RETURNING `+sessionCols,
+		name, now.UnixNano(), now.Add(d).UnixNano())
+	sess, err := scanSession(row)
+	if isUniqueViolation(err) {
+		return Session{}, ErrActiveSession
+	}
+	return sess, err
+}
+
+func (s *Store) Active() (Session, error) {
+	sess, err := scanSession(s.db.QueryRow(
+		`SELECT ` + sessionCols + ` FROM sessions WHERE stopped_at IS NULL`))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNoActive
+	}
+	return sess, err
+}
+
+// AddNote is a single INSERT ... SELECT, so finding the active session and
+// writing the note are atomic without a read-then-write transaction upgrade.
+func (s *Store) AddNote(body string, now time.Time) (Note, error) {
+	var n Note
+	var created int64
+	err := s.db.QueryRow(
+		`INSERT INTO notes(session_id, created_at, body)
+		 SELECT id, ?, ? FROM sessions WHERE stopped_at IS NULL
+		 RETURNING id, session_id, created_at, body`,
+		now.UnixNano(), body).Scan(&n.ID, &n.SessionID, &created, &n.Body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Note{}, ErrNoActive
+	}
+	if err != nil {
+		return Note{}, err
+	}
+	n.CreatedAt = time.Unix(0, created).In(time.Local)
+	return n, nil
+}
+
+func (s *Store) Notes(sessionID int64) ([]Note, error) {
+	rows, err := s.db.Query(
+		`SELECT id, session_id, created_at, body FROM notes WHERE session_id = ? ORDER BY id`,
+		sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var notes []Note
+	for rows.Next() {
+		var n Note
+		var created int64
+		if err := rows.Scan(&n.ID, &n.SessionID, &created, &n.Body); err != nil {
+			return nil, err
+		}
+		n.CreatedAt = time.Unix(0, created).In(time.Local)
+		notes = append(notes, n)
+	}
+	return notes, rows.Err()
+}
+
+func (s *Store) Stop(now time.Time) (Session, error) {
+	sess, err := scanSession(s.db.QueryRow(
+		`UPDATE sessions SET stopped_at = ? WHERE stopped_at IS NULL RETURNING `+sessionCols,
+		now.UnixNano()))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNoActive
+	}
+	return sess, err
+}
+
+func (s *Store) Session(id int64) (Session, error) {
+	sess, err := scanSession(s.db.QueryRow(
+		`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, id))
+	if err != nil {
+		return Session{}, fmt.Errorf("session %d: %w", id, err)
+	}
+	return sess, nil
+}
+
+func scanSession(row *sql.Row) (Session, error) {
+	var sess Session
+	var started, ends int64
+	var stopped sql.NullInt64
+	if err := row.Scan(&sess.ID, &sess.Name, &started, &ends, &stopped); err != nil {
+		return Session{}, err
+	}
+	sess.StartedAt = time.Unix(0, started).In(time.Local)
+	sess.EndsAt = time.Unix(0, ends).In(time.Local)
+	if stopped.Valid {
+		t := time.Unix(0, stopped.Int64).In(time.Local)
+		sess.StoppedAt = &t
+	}
+	return sess, nil
+}
+
+func isUniqueViolation(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code() == sqliteConstraintUnique
+}

@@ -1,0 +1,281 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/simon-yc/timebox/internal/store"
+)
+
+const usage = `Usage:
+  timebox start <duration> <name...>   start a session and run the countdown (e.g. 25m, 1h, 90s)
+  timebox note <text...>               save a timestamped note on the active session
+  timebox status                       show the active session and its notes
+  timebox stop                         stop the active session
+`
+
+const timeFmt = "15:04:05"
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	cmd, rest := args[0], args[1:]
+	var (
+		d    time.Duration
+		text string
+		err  error
+	)
+	switch cmd {
+	case "start":
+		d, text, err = parseStart(rest)
+	case "note":
+		text, err = parseNote(rest)
+	case "status", "stop":
+		if len(rest) > 0 {
+			err = fmt.Errorf("%s takes no arguments", cmd)
+		}
+	default:
+		err = fmt.Errorf("unknown command %q", cmd)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n%s", err, usage)
+		return 2
+	}
+
+	path, err := dbPath()
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(path), 0o700)
+	}
+	var st *store.Store
+	if err == nil {
+		st, err = store.Open(path)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	code, err := dispatch(cmd, d, text, st, stdout, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+	}
+	return code
+}
+
+func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout, stderr io.Writer) (int, error) {
+	switch cmd {
+	case "start":
+		s, err := st.Start(text, d, time.Now())
+		if errors.Is(err, store.ErrActiveSession) {
+			fmt.Fprintln(stderr, `Error: a session is already active. Run "timebox status".`)
+			return 1, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(stdout, "Task: %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the session saved; use \"timebox note\" from another pane.\n",
+			s.Name, d, s.StartedAt.Format(timeFmt), s.EndsAt.Format(timeFmt))
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		return countdown(ctx, stdout, s, st.Active, ticker.C, systemNotify(stderr)), nil
+
+	case "note":
+		n, err := st.AddNote(text, time.Now())
+		if errors.Is(err, store.ErrNoActive) {
+			fmt.Fprintln(stderr, `Error: no active session. Start one with "timebox start".`)
+			return 1, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		s, err := st.Session(n.SessionID)
+		if err != nil {
+			return 1, err
+		}
+		notes, err := st.Notes(n.SessionID)
+		if err != nil {
+			return 1, err
+		}
+		pos := len(notes)
+		for i, x := range notes {
+			if x.ID == n.ID {
+				pos = i + 1
+			}
+		}
+		fmt.Fprintf(stdout, "Saved note #%d at %s to \"%s\".\n", pos, n.CreatedAt.Format(timeFmt), s.Name)
+
+	case "status":
+		s, err := st.Active()
+		if errors.Is(err, store.ErrNoActive) {
+			fmt.Fprintln(stdout, "No active session.")
+			return 0, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		notes, err := st.Notes(s.ID)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprint(stdout, renderStatus(s, notes, time.Now()))
+
+	case "stop":
+		s, err := st.Stop(time.Now())
+		if errors.Is(err, store.ErrNoActive) {
+			fmt.Fprintln(stdout, "No active session.")
+			return 0, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		notes, err := st.Notes(s.ID)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(stdout, "Stopped \"%s\". Kept %d note(s).\n", s.Name, len(notes))
+	}
+	return 0, nil
+}
+
+func dbPath() (string, error) {
+	if p, ok := os.LookupEnv("TIMEBOX_GO_DB"); ok {
+		if p == "" {
+			return "", errors.New("TIMEBOX_GO_DB is set but empty")
+		}
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "timebox-go", "timebox.sqlite3"), nil
+}
+
+func parseStart(args []string) (time.Duration, string, error) {
+	if len(args) == 0 {
+		return 0, "", errors.New("start needs a duration and a name")
+	}
+	d, err := time.ParseDuration(args[0])
+	if err != nil {
+		return 0, "", fmt.Errorf("invalid duration %q (try 25m, 1h, 90s)", args[0])
+	}
+	if d <= 0 {
+		return 0, "", errors.New("duration must be greater than zero")
+	}
+	name := strings.TrimSpace(strings.Join(args[1:], " "))
+	if name == "" {
+		return 0, "", errors.New("start needs a name")
+	}
+	return d, name, nil
+}
+
+func parseNote(args []string) (string, error) {
+	text := strings.TrimSpace(strings.Join(args, " "))
+	if text == "" {
+		return "", errors.New("note needs text")
+	}
+	return text, nil
+}
+
+func ceilSeconds(d time.Duration) int { return int((d + time.Second - 1) / time.Second) }
+
+func formatClock(d time.Duration) string {
+	s := max(ceilSeconds(d), 0)
+	if s >= 3600 {
+		return fmt.Sprintf("%02d:%02d:%02d", s/3600, s/60%60, s%60)
+	}
+	return fmt.Sprintf("%02d:%02d", s/60, s%60)
+}
+
+func formatRemaining(d time.Duration) string {
+	s := ceilSeconds(d)
+	switch {
+	case s <= 0:
+		return "time is up"
+	case s >= 3600:
+		return fmt.Sprintf("%dh %02dm %02ds", s/3600, s/60%60, s%60)
+	}
+	return fmt.Sprintf("%dm %02ds", s/60, s%60)
+}
+
+func renderStatus(s store.Session, notes []store.Note, now time.Time) string {
+	const full = "2006-01-02 15:04:05"
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session: %s\nStarted: %s\nEnds: %s\nRemaining: %s\n",
+		s.Name, s.StartedAt.Local().Format(full), s.EndsAt.Local().Format(full), formatRemaining(s.EndsAt.Sub(now)))
+	fmt.Fprintf(&b, "Notes (%d):\n", len(notes))
+	if len(notes) == 0 {
+		b.WriteString("  (none)\n")
+	}
+	for _, n := range notes {
+		fmt.Fprintf(&b, "  [%s] %s\n", n.CreatedAt.Local().Format(timeFmt), n.Body)
+	}
+	return b.String()
+}
+
+func countdown(ctx context.Context, out io.Writer, s store.Session, active func() (store.Session, error), tick <-chan time.Time, notify func(string)) int {
+	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(s.EndsAt.Sub(s.StartedAt)))
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Fprintf(out, "\nTimer closed. Session \"%s\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n", s.Name)
+			return 130
+		case now := <-tick:
+			// Other errors (e.g. a briefly locked DB) are transient; keep counting.
+			cur, err := active()
+			if errors.Is(err, store.ErrNoActive) || (err == nil && cur.ID != s.ID) {
+				fmt.Fprintln(out, "\nSession stopped.")
+				return 0
+			}
+			left := s.EndsAt.Sub(now)
+			if left <= 0 {
+				fmt.Fprintf(out, "\nTime is up: %s\n", s.Name)
+				notify(s.Name)
+				return 0
+			}
+			fmt.Fprintf(out, "\rRemaining: %s ", formatClock(left))
+		}
+	}
+}
+
+func escapeAppleScript(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
+}
+
+func systemNotify(stderr io.Writer) func(string) {
+	return func(name string) {
+		script := fmt.Sprintf(`display dialog "Time is up: %s" with title "Timebox" buttons {"OK"} default button "OK"`, escapeAppleScript(name))
+		cmds := [][]string{
+			{"/usr/bin/afplay", "/System/Library/Sounds/Glass.aiff"},
+			{"/usr/bin/osascript", "-e", script},
+		}
+		var wg sync.WaitGroup
+		for _, c := range cmds {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := exec.Command(c[0], c[1:]...).Run(); err != nil {
+					fmt.Fprintf(stderr, "Warning: %s failed: %v\n", filepath.Base(c[0]), err)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+}

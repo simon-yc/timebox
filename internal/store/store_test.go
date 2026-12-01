@@ -1,0 +1,178 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func open(t *testing.T, path string) *Store {
+	t.Helper()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	a, b := open(t, path), open(t, path)
+
+	t0 := time.Now().Truncate(time.Millisecond)
+	sess, err := a.Start("focus", 25*time.Minute, t0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !sess.EndsAt.Equal(t0.Add(25 * time.Minute)) {
+		t.Errorf("EndsAt = %v, want %v", sess.EndsAt, t0.Add(25*time.Minute))
+	}
+
+	t1, t2 := t0.Add(time.Minute), t0.Add(2*time.Minute)
+	for _, in := range []struct {
+		body string
+		at   time.Time
+	}{{"first", t1}, {"second", t2}} {
+		n, err := b.AddNote(in.body, in.at)
+		if err != nil {
+			t.Fatalf("AddNote(%q): %v", in.body, err)
+		}
+		if n.SessionID != sess.ID {
+			t.Errorf("note session = %d, want %d", n.SessionID, sess.ID)
+		}
+	}
+
+	check := func(s *Store, id int64) {
+		t.Helper()
+		notes, err := s.Notes(id)
+		if err != nil {
+			t.Fatalf("Notes: %v", err)
+		}
+		if len(notes) != 2 || notes[0].Body != "first" || notes[1].Body != "second" {
+			t.Fatalf("notes = %+v, want [first second]", notes)
+		}
+		if !notes[0].CreatedAt.Equal(t1) || !notes[1].CreatedAt.Equal(t2) {
+			t.Errorf("timestamps = %v, %v; want %v, %v", notes[0].CreatedAt, notes[1].CreatedAt, t1, t2)
+		}
+	}
+	check(a, sess.ID)
+
+	stopAt := t0.Add(3 * time.Minute)
+	stopped, err := a.Stop(stopAt)
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if stopped.StoppedAt == nil || !stopped.StoppedAt.Equal(stopAt) {
+		t.Fatalf("Stop returned StoppedAt = %v, want %v", stopped.StoppedAt, stopAt)
+	}
+	check(b, sess.ID)
+
+	a.Close()
+	b.Close()
+	c := open(t, path)
+	got, err := c.Session(sess.ID)
+	if err != nil {
+		t.Fatalf("Session: %v", err)
+	}
+	if got.StoppedAt == nil || !got.StoppedAt.Equal(stopAt) {
+		t.Errorf("reopened StoppedAt = %v, want %v", got.StoppedAt, stopAt)
+	}
+	check(c, sess.ID)
+	if _, err := c.Active(); !errors.Is(err, ErrNoActive) {
+		t.Errorf("Active after stop: err = %v, want ErrNoActive", err)
+	}
+}
+
+func TestSessionLifecycleErrors(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	now := time.Now()
+
+	if _, err := s.AddNote("x", now); !errors.Is(err, ErrNoActive) {
+		t.Errorf("AddNote with nothing active: err = %v, want ErrNoActive", err)
+	}
+	if _, err := s.Stop(now); !errors.Is(err, ErrNoActive) {
+		t.Errorf("Stop with nothing active: err = %v, want ErrNoActive", err)
+	}
+	if _, err := s.Active(); !errors.Is(err, ErrNoActive) {
+		t.Errorf("Active with nothing active: err = %v, want ErrNoActive", err)
+	}
+
+	first, err := s.Start("one", time.Hour, now)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := s.Start("two", time.Hour, now); !errors.Is(err, ErrActiveSession) {
+		t.Errorf("Start while active: err = %v, want ErrActiveSession", err)
+	}
+	if active, err := s.Active(); err != nil || active.ID != first.ID {
+		t.Errorf("Active = %+v, %v; want session %d", active, err, first.ID)
+	}
+	if _, err := s.AddNote("old", now); err != nil {
+		t.Fatalf("AddNote: %v", err)
+	}
+	if _, err := s.Stop(now); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	second, err := s.Start("two", time.Hour, now)
+	if err != nil {
+		t.Fatalf("Start after stop: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("second session reused id %d", second.ID)
+	}
+	if _, err := s.AddNote("new", now); err != nil {
+		t.Fatalf("AddNote: %v", err)
+	}
+
+	oldNotes, _ := s.Notes(first.ID)
+	newNotes, _ := s.Notes(second.ID)
+	if len(oldNotes) != 1 || oldNotes[0].Body != "old" {
+		t.Errorf("old session notes = %+v, want [old]", oldNotes)
+	}
+	if len(newNotes) != 1 || newNotes[0].Body != "new" {
+		t.Errorf("new session notes = %+v, want [new]", newNotes)
+	}
+}
+
+func TestRejectsEmptyInput(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	now := time.Now()
+	if _, err := s.Start("", time.Hour, now); err == nil {
+		t.Error("Start with empty name succeeded")
+	}
+	if _, err := s.Start("ok", time.Hour, now); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := s.AddNote("", now); err == nil || errors.Is(err, ErrNoActive) {
+		t.Errorf("AddNote with empty body: err = %v, want a constraint error", err)
+	}
+}
+
+func TestConcurrentStartCreatesOneSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	handles := []*Store{open(t, path), open(t, path), open(t, path), open(t, path)}
+	errs := make(chan error, len(handles))
+	for _, h := range handles {
+		go func() {
+			_, err := h.Start("race", time.Hour, time.Now())
+			errs <- err
+		}()
+	}
+	var ok, active int
+	for range handles {
+		switch err := <-errs; {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrActiveSession):
+			active++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if ok != 1 || active != len(handles)-1 {
+		t.Errorf("ok=%d active=%d, want 1 and %d", ok, active, len(handles)-1)
+	}
+}

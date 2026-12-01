@@ -1,0 +1,160 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/simon-yc/timebox/internal/store"
+)
+
+func TestParseStart(t *testing.T) {
+	d, name, err := parseStart([]string{"25m", "write", "the", "docs"})
+	if err != nil || d != 25*time.Minute || name != "write the docs" {
+		t.Fatalf("got %v %q %v", d, name, err)
+	}
+	for _, args := range [][]string{nil, {"25m"}, {"25m", "  "}, {"soon", "x"}, {"0s", "x"}, {"-5m", "x"}, {"25", "x"}} {
+		if _, _, err := parseStart(args); err == nil {
+			t.Errorf("parseStart(%q) should fail", args)
+		}
+	}
+}
+
+func TestParseNote(t *testing.T) {
+	if got, err := parseNote([]string{" fix ", "the bug "}); err != nil || got != "fix  the bug" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if _, err := parseNote([]string{" ", ""}); err == nil {
+		t.Fatal("blank note should fail")
+	}
+}
+
+func TestFormatting(t *testing.T) {
+	clock := map[time.Duration]string{
+		25 * time.Minute:                  "25:00",
+		90*time.Second + time.Millisecond: "01:31",
+		time.Hour:                         "01:00:00",
+		-time.Second:                      "00:00",
+	}
+	for d, want := range clock {
+		if got := formatClock(d); got != want {
+			t.Errorf("formatClock(%v) = %q, want %q", d, got, want)
+		}
+	}
+	rem := map[time.Duration]string{
+		12*time.Minute + 5*time.Second: "12m 05s",
+		time.Hour + 2*time.Minute:      "1h 02m 00s",
+		0:                              "time is up",
+		-time.Minute:                   "time is up",
+	}
+	for d, want := range rem {
+		if got := formatRemaining(d); got != want {
+			t.Errorf("formatRemaining(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestRenderStatus(t *testing.T) {
+	start := time.Date(2026, 1, 2, 9, 0, 0, 0, time.Local)
+	s := store.Session{ID: 1, Name: "deep work", StartedAt: start, EndsAt: start.Add(25 * time.Minute)}
+	notes := []store.Note{
+		{Body: "first", CreatedAt: start.Add(time.Minute)},
+		{Body: "second", CreatedAt: start.Add(2*time.Minute + 3*time.Second)},
+	}
+	want := "Session: deep work\nStarted: 2026-01-02 09:00:00\nEnds: 2026-01-02 09:25:00\nRemaining: 12m 05s\n" +
+		"Notes (2):\n  [09:01:00] first\n  [09:02:03] second\n"
+	if got := renderStatus(s, notes, start.Add(12*time.Minute+55*time.Second)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	got := renderStatus(s, nil, start.Add(time.Hour))
+	if !strings.Contains(got, "Remaining: time is up\n") || !strings.HasSuffix(got, "Notes (0):\n  (none)\n") {
+		t.Errorf("empty/expired status wrong:\n%s", got)
+	}
+}
+
+func TestEscapeAppleScript(t *testing.T) {
+	if got := escapeAppleScript(`say "hi" \ bye`); got != `say \"hi\" \\ bye` {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestCountdown(t *testing.T) {
+	start := time.Date(2026, 1, 2, 9, 0, 0, 0, time.Local)
+	s := store.Session{ID: 7, Name: "focus", StartedAt: start, EndsAt: start.Add(3 * time.Second)}
+	stay := func() (store.Session, error) { return s, nil }
+
+	run := func(ctx context.Context, active func() (store.Session, error), ticks ...time.Duration) (string, int, []string) {
+		tick := make(chan time.Time, len(ticks))
+		for _, d := range ticks {
+			tick <- start.Add(d)
+		}
+		var out bytes.Buffer
+		var notified []string
+		code := countdown(ctx, &out, s, active, tick, func(n string) { notified = append(notified, n) })
+		return out.String(), code, notified
+	}
+
+	t.Run("time up notifies once and leaves session active", func(t *testing.T) {
+		out, code, notified := run(context.Background(), stay, time.Second, 2*time.Second, 3*time.Second, 4*time.Second)
+		if code != 0 || len(notified) != 1 || notified[0] != "focus" {
+			t.Fatalf("code=%d notified=%q", code, notified)
+		}
+		for _, want := range []string{"\rRemaining: 00:03 ", "\rRemaining: 00:02 ", "\rRemaining: 00:01 ", "\nTime is up: focus\n"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output missing %q: %q", want, out)
+			}
+		}
+	})
+
+	t.Run("stopped session exits without notifying", func(t *testing.T) {
+		gone := func() (store.Session, error) { return store.Session{}, store.ErrNoActive }
+		out, code, notified := run(context.Background(), gone, 5*time.Second)
+		if code != 0 || len(notified) != 0 || !strings.HasSuffix(out, "\nSession stopped.\n") {
+			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
+		}
+	})
+
+	t.Run("replaced session counts as stopped", func(t *testing.T) {
+		other := func() (store.Session, error) { return store.Session{ID: 8}, nil }
+		out, code, notified := run(context.Background(), other, 5*time.Second)
+		if code != 0 || len(notified) != 0 || !strings.Contains(out, "Session stopped.") {
+			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
+		}
+	})
+
+	t.Run("transient store error keeps counting", func(t *testing.T) {
+		busy := func() (store.Session, error) { return store.Session{}, context.DeadlineExceeded }
+		_, code, notified := run(context.Background(), busy, 3*time.Second)
+		if code != 0 || len(notified) != 1 {
+			t.Fatalf("code=%d notified=%q", code, notified)
+		}
+	})
+
+	t.Run("signal leaves session active", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		out, code, notified := run(ctx, stay)
+		want := "\nTimer closed. Session \"focus\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n"
+		if code != 130 || len(notified) != 0 || !strings.HasSuffix(out, want) {
+			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
+		}
+	})
+}
+
+func TestRunUsage(t *testing.T) {
+	for _, args := range [][]string{nil, {"help"}, {"-h"}, {"--help"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 0 || !strings.Contains(out.String(), "Usage:") {
+			t.Errorf("run(%q) = %d %q", args, code, out.String())
+		}
+	}
+	for _, args := range [][]string{{"bogus"}, {"start"}, {"start", "25m"}, {"note", " "}, {"status", "x"}, {"stop", "x"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 2 || !strings.Contains(errb.String(), "Usage:") {
+			t.Errorf("run(%q) = %d %q", args, code, errb.String())
+		}
+	}
+}
