@@ -93,6 +93,27 @@ func (s *Store) Active() (Session, error) {
 	return sess, err
 }
 
+// SessionsSince returns every session, active or stopped, that started at or
+// after t, newest first.
+func (s *Store) SessionsSince(t time.Time) ([]Session, error) {
+	rows, err := s.db.Query(
+		`SELECT `+sessionCols+` FROM sessions WHERE started_at >= ? ORDER BY started_at DESC, id DESC`,
+		t.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
 // AddNote is a single INSERT ... SELECT, so finding the active session and
 // writing the note are atomic without a read-then-write transaction upgrade.
 func (s *Store) AddNote(body string, now time.Time) (Note, error) {
@@ -153,7 +174,10 @@ func (s *Store) Session(id int64) (Session, error) {
 	return sess, nil
 }
 
-func scanSession(row *sql.Row) (Session, error) {
+// scanner is the Scan method shared by *sql.Row and *sql.Rows.
+type scanner interface{ Scan(dest ...any) error }
+
+func scanSession(row scanner) (Session, error) {
 	var sess Session
 	var started, ends int64
 	var stopped sql.NullInt64

@@ -10,9 +10,10 @@ timebox start 25m write the design doc   # pane 1: starts the session and counts
 timebox note "found the flaky test"      # pane 2: saves a timestamped note, repeat as needed
 timebox status                           # remaining time and all notes
 timebox stop                             # end the session
+timebox log [window]                     # newest sessions first, with notes, from the last 24h (or 3d, 36h, ...)
 ```
 
-Durations use Go syntax (`90s`, `25m`, `1h30m`). Only one session can be active at a time.
+Durations use Go syntax (`90s`, `25m`, `1h30m`). `log` also accepts whole days (`3d`). Only one session can be active at a time.
 
 Each `note` is written to the database immediately. Closing or interrupting the timer pane (Ctrl+C) does not stop the session; keep adding notes, check `status`, and run `stop` when done. When time runs out the timer plays a sound and shows a dialog, but the session stays active until `stop`.
 

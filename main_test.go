@@ -75,6 +75,86 @@ func TestRenderStatus(t *testing.T) {
 	}
 }
 
+func TestParseLog(t *testing.T) {
+	ok := []struct {
+		args  []string
+		d     time.Duration
+		label string
+	}{
+		{nil, 24 * time.Hour, "24h"},
+		{[]string{"3d"}, 72 * time.Hour, "3d"},
+		{[]string{"36h"}, 36 * time.Hour, "36h"},
+		{[]string{"90m"}, 90 * time.Minute, "90m"},
+		{[]string{"1h30m"}, 90 * time.Minute, "1h30m"},
+	}
+	for _, c := range ok {
+		d, label, err := parseLog(c.args)
+		if err != nil || d != c.d || label != c.label {
+			t.Errorf("parseLog(%q) = %v %q %v, want %v %q", c.args, d, label, err, c.d, c.label)
+		}
+	}
+	for _, args := range [][]string{{"x"}, {"d"}, {"1.5d"}, {"0d"}, {"-2d"}, {"0s"}, {"-5m"}, {"24"}, {"99999999999d"}, {"1h", "2h"}} {
+		if _, _, err := parseLog(args); err == nil {
+			t.Errorf("parseLog(%q) should fail", args)
+		}
+	}
+	if _, _, err := parseLog([]string{"x"}); err == nil || err.Error() != `invalid window "x" (try 24h, 3d, 90m)` {
+		t.Errorf("error text = %v", err)
+	}
+}
+
+func TestFormatPlanned(t *testing.T) {
+	cases := map[time.Duration]string{
+		25 * time.Minute:                      "25m",
+		time.Hour:                             "1h",
+		90 * time.Minute:                      "1h30m",
+		90 * time.Second:                      "1m30s",
+		45 * time.Second:                      "45s",
+		time.Hour + 5*time.Second:             "1h0m5s",
+		25*time.Minute + 400*time.Millisecond: "25m",
+	}
+	for d, want := range cases {
+		if got := formatPlanned(d); got != want {
+			t.Errorf("formatPlanned(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestRenderLog(t *testing.T) {
+	at := func(month time.Month, day, h, m, sec int) time.Time {
+		return time.Date(2026, month, day, h, m, sec, 0, time.Local)
+	}
+	stopped := at(time.November, 30, 17, 36, 0)
+	sessions := []store.Session{
+		{ID: 3, Name: "second thing", StartedAt: at(time.December, 1, 17, 40, 0), EndsAt: at(time.December, 1, 18, 5, 0)},
+		{ID: 2, Name: "write the design doc", StartedAt: at(time.November, 30, 17, 11, 0), EndsAt: at(time.November, 30, 17, 36, 0), StoppedAt: &stopped},
+		{ID: 1, Name: "plan the week", StartedAt: at(time.November, 30, 9, 0, 0), EndsAt: at(time.November, 30, 10, 30, 0), StoppedAt: &stopped},
+	}
+	notes := map[int64][]store.Note{
+		2: {
+			{Body: "found the flaky test", CreatedAt: at(time.November, 30, 17, 15, 2)},
+			{Body: "fixed it", CreatedAt: at(time.November, 30, 17, 18, 40)},
+		},
+	}
+	want := "2026-12-01\n" +
+		"  17:40-       second thing  (active, 25m planned)\n" +
+		"    (no notes)\n" +
+		"\n" +
+		"2026-11-30\n" +
+		"  17:11-17:36  write the design doc  (25m planned)\n" +
+		"    [17:15:02] found the flaky test\n" +
+		"    [17:18:40] fixed it\n" +
+		"  09:00-17:36  plan the week  (1h30m planned)\n" +
+		"    (no notes)\n"
+	if got := renderLog(sessions, notes, "3d"); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	if got, want := renderLog(nil, nil, "3d"), "No sessions in the last 3d.\n"; got != want {
+		t.Errorf("empty = %q, want %q", got, want)
+	}
+}
+
 func TestEscapeAppleScript(t *testing.T) {
 	if got := escapeAppleScript(`say "hi" \ bye`); got != `say \"hi\" \\ bye` {
 		t.Errorf("got %s", got)
@@ -151,7 +231,7 @@ func TestRunUsage(t *testing.T) {
 			t.Errorf("run(%q) = %d %q", args, code, out.String())
 		}
 	}
-	for _, args := range [][]string{{"bogus"}, {"start"}, {"start", "25m"}, {"note", " "}, {"status", "x"}, {"stop", "x"}} {
+	for _, args := range [][]string{{"bogus"}, {"start"}, {"start", "25m"}, {"note", " "}, {"status", "x"}, {"stop", "x"}, {"log", "1h", "2h"}, {"log", "soon"}, {"log", "0d"}, {"log", "-1h"}} {
 		var out, errb bytes.Buffer
 		if code := run(args, &out, &errb); code != 2 || !strings.Contains(errb.String(), "Usage:") {
 			t.Errorf("run(%q) = %d %q", args, code, errb.String())

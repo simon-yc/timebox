@@ -50,4 +50,12 @@ run "$TB" stop
 N=$(sqlite3 "$TIMEBOX_GO_DB" "SELECT count(*) FROM notes WHERE session_id = 2;")
 [ "$N" = 2 ] || fail "expected 2 notes on session 2, got $N"
 
+echo "== 4. log lists sessions newest first, notes in save order"
+LOG=$("$TB" log)
+echo "\$ timebox log"; echo "$LOG"; echo
+[ "$(echo "$LOG" | grep -c 'planned)')" = 2 ] || fail "expected 2 sessions in log"
+[ "$(echo "$LOG" | grep "planned)" | head -1 | grep -c "Second block")" = 1 ] || fail "log not newest first"
+echo "$LOG" | grep -A2 'Write the report' | tail -2 | sed 's/.*] //' | paste -sd, - | grep -qx 'first update,second update' || fail "log notes out of order"
+"$TB" log 1m0x >/dev/null 2>&1 && fail "bad window accepted"
+
 echo "PASS"

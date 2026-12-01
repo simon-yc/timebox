@@ -176,3 +176,59 @@ func TestConcurrentStartCreatesOneSession(t *testing.T) {
 		t.Errorf("ok=%d active=%d, want 1 and %d", ok, active, len(handles)-1)
 	}
 }
+
+func TestSessionsSince(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+
+	// Inserted out of chronological order, with a tie on started_at, to show
+	// that the result is newest first by started_at then id, not by insertion.
+	var ids []int64
+	for _, in := range []struct {
+		name string
+		at   time.Time
+		stop bool
+	}{
+		{"late", t0.Add(2 * time.Hour), true},
+		{"tie-a", t0, true},
+		{"tie-b", t0, true},
+		{"too old", t0.Add(-time.Nanosecond), true},
+		{"active", t0.Add(3 * time.Hour), false},
+	} {
+		sess, err := s.Start(in.name, 25*time.Minute, in.at)
+		if err != nil {
+			t.Fatalf("Start(%q): %v", in.name, err)
+		}
+		ids = append(ids, sess.ID)
+		if in.stop {
+			if _, err := s.Stop(in.at.Add(time.Minute)); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		}
+	}
+
+	got, err := s.SessionsSince(t0)
+	if err != nil {
+		t.Fatalf("SessionsSince: %v", err)
+	}
+	wantNames := []string{"active", "late", "tie-b", "tie-a"}
+	if len(got) != len(wantNames) {
+		t.Fatalf("got %d sessions, want %d: %+v", len(got), len(wantNames), got)
+	}
+	for i, name := range wantNames {
+		if got[i].Name != name {
+			t.Errorf("sessions[%d] = %q, want %q", i, got[i].Name, name)
+		}
+	}
+	if got[2].ID != ids[2] || got[3].ID != ids[1] {
+		t.Errorf("tie order = %d, %d; want %d, %d", got[2].ID, got[3].ID, ids[2], ids[1])
+	}
+	if got[0].StoppedAt != nil || got[3].StoppedAt == nil {
+		t.Errorf("active/stopped state wrong: %v, %v", got[0].StoppedAt, got[3].StoppedAt)
+	}
+
+	none, err := s.SessionsSince(t0.Add(24 * time.Hour))
+	if err != nil || len(none) != 0 {
+		t.Errorf("SessionsSince(future) = %+v, %v; want empty", none, err)
+	}
+}

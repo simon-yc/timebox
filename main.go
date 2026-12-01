@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +24,7 @@ const usage = `Usage:
   timebox note <text...>               save a timestamped note on the active session
   timebox status                       show the active session and its notes
   timebox stop                         stop the active session
+  timebox log [window]                 show sessions and notes from the last 24h (or 3d, 36h, ...)
 `
 
 const timeFmt = "15:04:05"
@@ -44,6 +47,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		d, text, err = parseStart(rest)
 	case "note":
 		text, err = parseNote(rest)
+	case "log":
+		d, text, err = parseLog(rest)
 	case "status", "stop":
 		if len(rest) > 0 {
 			err = fmt.Errorf("%s takes no arguments", cmd)
@@ -136,6 +141,20 @@ func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout,
 		}
 		fmt.Fprint(stdout, renderStatus(s, notes, time.Now()))
 
+	case "log":
+		now := time.Now()
+		sessions, err := st.SessionsSince(now.Add(-d))
+		if err != nil {
+			return 1, err
+		}
+		notes := make(map[int64][]store.Note, len(sessions))
+		for _, s := range sessions {
+			if notes[s.ID], err = st.Notes(s.ID); err != nil {
+				return 1, err
+			}
+		}
+		fmt.Fprint(stdout, renderLog(sessions, notes, text))
+
 	case "stop":
 		s, err := st.Stop(time.Now())
 		if errors.Is(err, store.ErrNoActive) {
@@ -194,6 +213,32 @@ func parseNote(args []string) (string, error) {
 	return text, nil
 }
 
+// parseLog returns the window and its label as typed. A bare `log` is 24h.
+func parseLog(args []string) (time.Duration, string, error) {
+	switch len(args) {
+	case 0:
+		return 24 * time.Hour, "24h", nil
+	case 1:
+	default:
+		return 0, "", errors.New("log takes at most one window")
+	}
+	w := args[0]
+	d, err := time.ParseDuration(w)
+	if days, ok := strings.CutSuffix(w, "d"); ok {
+		n, aerr := strconv.Atoi(days)
+		if aerr == nil && n <= math.MaxInt64/int(24*time.Hour) && n >= math.MinInt64/int(24*time.Hour) {
+			d, err = time.Duration(n)*24*time.Hour, nil
+		}
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("invalid window %q (try 24h, 3d, 90m)", w)
+	}
+	if d <= 0 {
+		return 0, "", errors.New("window must be greater than zero")
+	}
+	return d, w, nil
+}
+
 func ceilSeconds(d time.Duration) int { return int((d + time.Second - 1) / time.Second) }
 
 func formatClock(d time.Duration) string {
@@ -226,6 +271,52 @@ func renderStatus(s store.Session, notes []store.Note, now time.Time) string {
 	}
 	for _, n := range notes {
 		fmt.Fprintf(&b, "  [%s] %s\n", n.CreatedAt.Local().Format(timeFmt), n.Body)
+	}
+	return b.String()
+}
+
+// formatPlanned renders d compactly: 25m, 1h30m, 1m30s.
+func formatPlanned(d time.Duration) string {
+	s := d.Round(time.Second).String()
+	if t, ok := strings.CutSuffix(s, "m0s"); ok {
+		s = t + "m"
+	}
+	if t, ok := strings.CutSuffix(s, "h0m"); ok {
+		s = t + "h"
+	}
+	return s
+}
+
+// renderLog prints sessions (newest first, as the store returns them) grouped
+// by local start date, each followed by its notes.
+func renderLog(sessions []store.Session, notes map[int64][]store.Note, window string) string {
+	if len(sessions) == 0 {
+		return fmt.Sprintf("No sessions in the last %s.\n", window)
+	}
+	var b strings.Builder
+	day := ""
+	for _, s := range sessions {
+		if d := s.StartedAt.Local().Format("2006-01-02"); d != day {
+			if day != "" {
+				b.WriteByte('\n')
+			}
+			day = d
+			fmt.Fprintln(&b, day)
+		}
+		span, state := s.StartedAt.Local().Format("15:04")+"-", ""
+		if s.StoppedAt == nil {
+			state = "active, "
+		} else {
+			span += s.StoppedAt.Local().Format("15:04")
+		}
+		fmt.Fprintf(&b, "  %-11s  %s  (%s%s planned)\n", span, s.Name, state, formatPlanned(s.EndsAt.Sub(s.StartedAt)))
+		ns := notes[s.ID]
+		if len(ns) == 0 {
+			b.WriteString("    (no notes)\n")
+		}
+		for _, n := range ns {
+			fmt.Fprintf(&b, "    [%s] %s\n", n.CreatedAt.Local().Format(timeFmt), n.Body)
+		}
 	}
 	return b.String()
 }
