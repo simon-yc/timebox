@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	ErrActiveSession = errors.New("a session is already active")
-	ErrNoActive      = errors.New("no active session")
+	ErrActiveSession = errors.New("a session is already running")
+	ErrNoActive      = errors.New("no running or timed-up session")
+	ErrNoSession     = errors.New("no session yet")
 )
 
 type Session struct {
@@ -21,6 +22,27 @@ type Session struct {
 	StartedAt time.Time
 	EndsAt    time.Time
 	StoppedAt *time.Time
+}
+
+// State is derived from the stored columns: a session is stopped once
+// stopped_at is set, running until ends_at, and timed-up after ends_at until it
+// is stopped or the next Start closes it.
+type State int
+
+const (
+	Running State = iota
+	TimeUp
+	Stopped
+)
+
+func (s Session) State(now time.Time) State {
+	switch {
+	case s.StoppedAt != nil:
+		return Stopped
+	case now.Before(s.EndsAt):
+		return Running
+	}
+	return TimeUp
 }
 
 type Note struct {
@@ -73,22 +95,41 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Start begins a session. A time-up session is closed at its own deadline
+// first, in the same transaction, so a new block never needs a manual stop.
+// A running session still blocks it.
 func (s *Store) Start(name string, d time.Duration, now time.Time) (Session, error) {
-	row := s.db.QueryRow(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Session{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`UPDATE sessions SET stopped_at = ends_at WHERE stopped_at IS NULL AND ends_at <= ?`,
+		now.UnixNano()); err != nil {
+		return Session{}, err
+	}
+	sess, err := scanSession(tx.QueryRow(
 		`INSERT INTO sessions(name, started_at, ends_at) VALUES (?, ?, ?) RETURNING `+sessionCols,
-		name, now.UnixNano(), now.Add(d).UnixNano())
-	sess, err := scanSession(row)
+		name, now.UnixNano(), now.Add(d).UnixNano()))
 	if isUniqueViolation(err) {
 		return Session{}, ErrActiveSession
 	}
-	return sess, err
+	if err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, err
+	}
+	return sess, nil
 }
 
-func (s *Store) Active() (Session, error) {
+// Latest returns the most recent session in any state.
+func (s *Store) Latest() (Session, error) {
 	sess, err := scanSession(s.db.QueryRow(
-		`SELECT ` + sessionCols + ` FROM sessions WHERE stopped_at IS NULL`))
+		`SELECT ` + sessionCols + ` FROM sessions ORDER BY id DESC LIMIT 1`))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Session{}, ErrNoActive
+		return Session{}, ErrNoSession
 	}
 	return sess, err
 }
@@ -114,18 +155,20 @@ func (s *Store) SessionsSince(t time.Time) ([]Session, error) {
 	return out, rows.Err()
 }
 
-// AddNote is a single INSERT ... SELECT, so finding the active session and
-// writing the note are atomic without a read-then-write transaction upgrade.
+// AddNote attaches the note to the most recent session, running or not, so a
+// note about a block that just ended still lands there until the next Start.
+// It is a single INSERT ... SELECT, so finding the session and writing the note
+// are atomic without a read-then-write transaction upgrade.
 func (s *Store) AddNote(body string, now time.Time) (Note, error) {
 	var n Note
 	var created int64
 	err := s.db.QueryRow(
 		`INSERT INTO notes(session_id, created_at, body)
-		 SELECT id, ?, ? FROM sessions WHERE stopped_at IS NULL
+		 SELECT id, ?, ? FROM sessions ORDER BY id DESC LIMIT 1
 		 RETURNING id, session_id, created_at, body`,
 		now.UnixNano(), body).Scan(&n.ID, &n.SessionID, &created, &n.Body)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Note{}, ErrNoActive
+		return Note{}, ErrNoSession
 	}
 	if err != nil {
 		return Note{}, err
@@ -165,7 +208,7 @@ func (s *Store) Stop(now time.Time) (Session, error) {
 	return sess, err
 }
 
-// Extend moves the deadline of the active session d later. Before time-up it
+// Extend moves the deadline of the not-stopped session d later. Before time-up it
 // adds to the existing end; after time-up it counts from now. One UPDATE keeps
 // that atomic against a concurrent stop or extend.
 func (s *Store) Extend(d time.Duration, now time.Time) (Session, error) {

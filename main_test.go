@@ -58,8 +58,6 @@ func TestFormatting(t *testing.T) {
 	rem := map[time.Duration]string{
 		12*time.Minute + 5*time.Second: "12m 05s",
 		time.Hour + 2*time.Minute:      "1h 02m 00s",
-		0:                              "time is up",
-		-time.Minute:                   "time is up",
 	}
 	for d, want := range rem {
 		if got := formatRemaining(d); got != want {
@@ -75,15 +73,23 @@ func TestRenderStatus(t *testing.T) {
 		{Body: "first", CreatedAt: start.Add(time.Minute)},
 		{Body: "second", CreatedAt: start.Add(2*time.Minute + 3*time.Second)},
 	}
-	want := "Session: deep work\nStarted: 2026-01-02 09:00:00\nEnds: 2026-01-02 09:25:00\nRemaining: 12m 05s\n" +
-		"Notes (2):\n  [09:01:00] first\n  [09:02:03] second\n"
-	if got := renderStatus(s, notes, start.Add(12*time.Minute+55*time.Second)); got != want {
-		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	head := "Session: deep work\nStarted: 2026-01-02 09:00:00\nEnds: 2026-01-02 09:25:00\n"
+	tail := "Notes (2):\n  [09:01:00] first\n  [09:02:03] second\n"
+	const carryOn = `(notes still go to this session until the next "timebox start").` + "\n"
+
+	if got, want := renderStatus(s, notes, start.Add(12*time.Minute+55*time.Second)), head+"Remaining: 12m 05s\n"+tail; got != want {
+		t.Errorf("running:\n%s\nwant:\n%s", got, want)
 	}
 
-	got := renderStatus(s, nil, start.Add(time.Hour))
-	if !strings.Contains(got, "Remaining: time is up\n") || !strings.HasSuffix(got, "Notes (0):\n  (none)\n") {
-		t.Errorf("empty/expired status wrong:\n%s", got)
+	// Time-up and stopped sessions still take notes, and the state line says so.
+	timeUp := renderStatus(s, nil, start.Add(time.Hour))
+	if want := head + "Time is up " + carryOn + "Notes (0):\n  (none)\n"; timeUp != want {
+		t.Errorf("time-up:\n%s\nwant:\n%s", timeUp, want)
+	}
+	stopped := start.Add(10*time.Minute + 7*time.Second)
+	s.StoppedAt = &stopped
+	if got, want := renderStatus(s, notes, start.Add(time.Hour)), head+"Stopped at 09:10:07 "+carryOn+tail; got != want {
+		t.Errorf("stopped:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -137,8 +143,10 @@ func TestRenderLog(t *testing.T) {
 		return time.Date(2026, month, day, h, m, sec, 0, time.Local)
 	}
 	stopped := at(time.November, 30, 17, 36, 0)
+	now := at(time.December, 1, 17, 50, 0)
 	sessions := []store.Session{
-		{ID: 3, Name: "second thing", StartedAt: at(time.December, 1, 17, 40, 0), EndsAt: at(time.December, 1, 18, 5, 0)},
+		{ID: 4, Name: "running thing", StartedAt: at(time.December, 1, 17, 45, 0), EndsAt: at(time.December, 1, 18, 10, 0)},
+		{ID: 3, Name: "second thing", StartedAt: at(time.December, 1, 17, 15, 0), EndsAt: at(time.December, 1, 17, 40, 0)},
 		{ID: 2, Name: "write the design doc", StartedAt: at(time.November, 30, 17, 11, 0), EndsAt: at(time.November, 30, 17, 36, 0), StoppedAt: &stopped},
 		{ID: 1, Name: "plan the week", StartedAt: at(time.November, 30, 9, 0, 0), EndsAt: at(time.November, 30, 10, 30, 0), StoppedAt: &stopped},
 	}
@@ -149,7 +157,9 @@ func TestRenderLog(t *testing.T) {
 		},
 	}
 	want := "2026-12-01\n" +
-		"  17:40-       second thing  (active, 25m planned)\n" +
+		"  17:45-       running thing  (active, 25m planned)\n" +
+		"    (no notes)\n" +
+		"  17:15-17:40  second thing  (time up, 25m planned)\n" +
 		"    (no notes)\n" +
 		"\n" +
 		"2026-11-30\n" +
@@ -158,11 +168,11 @@ func TestRenderLog(t *testing.T) {
 		"    [17:18:40] fixed it\n" +
 		"  09:00-17:36  plan the week  (1h30m planned)\n" +
 		"    (no notes)\n"
-	if got := renderLog(sessions, notes, "3d"); got != want {
+	if got := renderLog(sessions, notes, "3d", now); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 
-	if got, want := renderLog(nil, nil, "3d"), "No sessions in the last 3d.\n"; got != want {
+	if got, want := renderLog(nil, nil, "3d", now), "No sessions in the last 3d.\n"; got != want {
 		t.Errorf("empty = %q, want %q", got, want)
 	}
 }
@@ -176,141 +186,95 @@ func TestEscapeAppleScript(t *testing.T) {
 func TestCountdown(t *testing.T) {
 	start := time.Date(2026, 1, 2, 9, 0, 0, 0, time.Local)
 	s := store.Session{ID: 7, Name: "focus", StartedAt: start, EndsAt: start.Add(3 * time.Second)}
-	stay := func() (store.Session, error) { return s, nil }
 
-	// script answers active() with one reply per tick, then reports the
-	// session stopped, which is how a real countdown ends after time-up.
+	// fetcher answers each tick with the next reply, then repeats the last.
 	type reply struct {
-		ends time.Duration // deadline offset from start; ignored when err is set
-		err  error
+		s   store.Session
+		err error
 	}
-	ends := func(d time.Duration) reply { return reply{ends: d} }
-	script := func(replies ...reply) func() (store.Session, error) {
-		return func() (store.Session, error) {
-			if len(replies) == 0 {
-				return store.Session{}, store.ErrNoActive
+	fetcher := func(replies ...reply) func(int64) (store.Session, error) {
+		return func(id int64) (store.Session, error) {
+			if id != s.ID {
+				t.Errorf("fetched session %d, want %d", id, s.ID)
 			}
 			r := replies[0]
-			replies = replies[1:]
-			if r.err != nil {
-				return store.Session{}, r.err
+			if len(replies) > 1 {
+				replies = replies[1:]
 			}
-			cur := s
-			cur.EndsAt = start.Add(r.ends)
-			return cur, nil
+			return r.s, r.err
 		}
 	}
-	sec := func(ns ...int) []time.Duration {
-		var ds []time.Duration
-		for _, n := range ns {
-			ds = append(ds, time.Duration(n)*time.Second)
-		}
-		return ds
+	same := reply{s: s}
+	busy := reply{err: context.DeadlineExceeded}
+	stopped := func() reply {
+		at := start.Add(time.Second)
+		cur := s
+		cur.StoppedAt = &at
+		return reply{s: cur}
+	}
+	extended := func(d time.Duration) reply {
+		cur := s
+		cur.EndsAt = start.Add(d)
+		return reply{s: cur}
 	}
 
-	run := func(ctx context.Context, active func() (store.Session, error), ticks ...time.Duration) (string, int, []string) {
+	run := func(ctx context.Context, fetch func(int64) (store.Session, error), ticks ...int) (string, int, []string) {
 		tick := make(chan time.Time, len(ticks))
-		for _, d := range ticks {
-			tick <- start.Add(d)
+		for _, n := range ticks {
+			tick <- start.Add(time.Duration(n) * time.Second)
 		}
 		var out bytes.Buffer
 		var notified []string
-		code := countdown(ctx, &out, s, active, tick, func(n string) { notified = append(notified, n) })
+		code := countdown(ctx, &out, fetch, s, start, tick, func(n string) { notified = append(notified, n) })
 		return out.String(), code, notified
 	}
-	const timeUp = "\nTime is up: focus. Run \"timebox extend <duration>\" or \"timebox stop\".\n"
+	const timeUp = "\nTime is up: focus.\nAdd notes with \"timebox note\", run \"timebox extend 10m\" for more time, or \"timebox start\" the next session.\n"
 
-	t.Run("time up notifies once and keeps running until stop", func(t *testing.T) {
-		d3 := ends(3 * time.Second)
-		out, code, notified := run(context.Background(), script(d3, d3, d3, d3, d3), sec(1, 2, 3, 4, 5, 6)...)
+	t.Run("time up exits 0 and notifies once", func(t *testing.T) {
+		// A fourth tick is queued; the countdown must not consume it.
+		out, code, notified := run(context.Background(), fetcher(same), 1, 2, 3, 4)
 		if code != 0 || len(notified) != 1 || notified[0] != "focus" {
 			t.Fatalf("code=%d notified=%q", code, notified)
 		}
-		for _, want := range []string{"\rRemaining: 00:03 ", "\rRemaining: 00:02 ", "\rRemaining: 00:01 ", timeUp} {
-			if !strings.Contains(out, want) {
-				t.Errorf("output missing %q: %q", want, out)
-			}
-		}
-		after := out[strings.Index(out, timeUp)+len(timeUp):]
-		if after != "\nSession stopped.\n" || strings.Count(out, "Time is up") != 1 {
-			t.Errorf("after time-up = %q, want only the stop line", after)
+		want := "\rRemaining: 00:03 \rRemaining: 00:02 \rRemaining: 00:01 " + timeUp
+		if out != want {
+			t.Errorf("got %q, want %q", out, want)
 		}
 	})
 
-	t.Run("extend after time-up resumes and notifies again", func(t *testing.T) {
-		d3, d9 := ends(3*time.Second), ends(9*time.Second)
-		out, code, notified := run(context.Background(), script(d3, d3, d3, d9, d9, d9, d9), sec(1, 3, 4, 6, 8, 9, 10, 11)...)
-		if code != 0 || len(notified) != 2 {
-			t.Fatalf("code=%d notified=%q", code, notified)
-		}
-		if got := strings.Count(out, timeUp); got != 2 {
-			t.Errorf("time-up lines = %d, want 2: %q", got, out)
-		}
-		const extended = "\nExtended. Now ends at 09:00:09.\n"
-		if strings.Count(out, extended) != 1 {
-			t.Errorf("want one %q in %q", extended, out)
-		}
-		order := []string{timeUp, extended, "\rRemaining: 00:03 ", "\rRemaining: 00:01 ", timeUp, "\nSession stopped.\n"}
-		rest := out
-		for _, want := range order {
-			i := strings.Index(rest, want)
-			if i < 0 {
-				t.Fatalf("missing %q (in order) in %q", want, out)
-			}
-			rest = rest[i+len(want):]
-		}
-	})
-
-	t.Run("extend before time-up changes remaining and notifies at the new deadline", func(t *testing.T) {
-		d3, d10 := ends(3*time.Second), ends(10*time.Second)
-		out, code, notified := run(context.Background(), script(d3, d10, d10, d10, d10), sec(1, 2, 3, 9, 10, 11)...)
-		if code != 0 || len(notified) != 1 {
-			t.Fatalf("code=%d notified=%q", code, notified)
-		}
-		for _, want := range []string{"\rRemaining: 00:02 ", "\rRemaining: 00:08 ", "\rRemaining: 00:07 ", "\rRemaining: 00:01 ", timeUp} {
-			if !strings.Contains(out, want) {
-				t.Errorf("output missing %q: %q", want, out)
-			}
-		}
-		if strings.Contains(out, "Extended.") || strings.Index(out, timeUp) < strings.Index(out, "\rRemaining: 00:01 ") {
-			t.Errorf("unexpected Extended line or early time-up: %q", out)
-		}
-	})
-
-	t.Run("stopped session exits without notifying", func(t *testing.T) {
-		gone := func() (store.Session, error) { return store.Session{}, store.ErrNoActive }
-		out, code, notified := run(context.Background(), gone, 5*time.Second)
+	t.Run("stopped session exits without notifying, even past its deadline", func(t *testing.T) {
+		out, code, notified := run(context.Background(), fetcher(same, stopped()), 1, 5)
 		if code != 0 || len(notified) != 0 || !strings.HasSuffix(out, "\nSession stopped.\n") {
 			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
 		}
 	})
 
-	t.Run("replaced session counts as stopped", func(t *testing.T) {
-		other := func() (store.Session, error) { return store.Session{ID: 8}, nil }
-		out, code, notified := run(context.Background(), other, 5*time.Second)
-		if code != 0 || len(notified) != 0 || !strings.Contains(out, "Session stopped.") {
-			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
+	t.Run("extended from another pane exits without notifying", func(t *testing.T) {
+		const handoff = "\nExtended to 09:00:13 from another pane; the countdown continues there.\n"
+		for _, tick := range []int{1, 4} { // before and after the old deadline
+			out, code, notified := run(context.Background(), fetcher(extended(13*time.Second)), tick)
+			if code != 0 || len(notified) != 0 || !strings.HasSuffix(out, handoff) || strings.Contains(out, "Time is up") {
+				t.Errorf("tick %d: code=%d notified=%q out=%q", tick, code, notified, out)
+			}
 		}
 	})
 
 	t.Run("transient store error keeps the last known deadline", func(t *testing.T) {
-		busy := reply{err: context.DeadlineExceeded}
-		// Never read a deadline: the start-time one applies and time-up fires.
-		_, code, notified := run(context.Background(), script(busy, busy, busy), sec(1, 2, 3, 4)...)
-		if code != 0 || len(notified) != 1 {
-			t.Fatalf("code=%d notified=%q", code, notified)
+		out, code, notified := run(context.Background(), fetcher(busy), 1, 2, 3)
+		if code != 0 || len(notified) != 1 || !strings.HasSuffix(out, timeUp) {
+			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
 		}
-		// An extension already seen survives a later error.
-		out, code, notified := run(context.Background(), script(ends(10*time.Second), busy), sec(1, 5, 6)...)
-		if code != 0 || len(notified) != 0 || !strings.Contains(out, "\rRemaining: 00:05 ") {
+		// An error is not a stop: the timer keeps drawing until the next good read.
+		out, code, notified = run(context.Background(), fetcher(busy, same, busy, stopped()), 1, 1, 2, 2)
+		if code != 0 || len(notified) != 0 || !strings.Contains(out, "\rRemaining: 00:01 ") || !strings.HasSuffix(out, "\nSession stopped.\n") {
 			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
 		}
 	})
 
-	t.Run("signal leaves session active", func(t *testing.T) {
+	t.Run("signal leaves session running", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		out, code, notified := run(ctx, stay)
+		out, code, notified := run(ctx, fetcher(same))
 		want := "\nTimer closed. Session \"focus\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n"
 		if code != 130 || len(notified) != 0 || !strings.HasSuffix(out, want) {
 			t.Fatalf("code=%d notified=%q out=%q", code, notified, out)
@@ -333,14 +297,30 @@ func TestRunUsage(t *testing.T) {
 	}
 }
 
-func TestRunExtend(t *testing.T) {
+// runCLI runs the CLI against the database at the TIMEBOX_GO_DB path.
+func runCLI(args ...string) (code int, stdout, stderr string) {
+	var out, errb bytes.Buffer
+	code = run(args, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestRunWithoutRunningSession(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
 	t.Setenv("TIMEBOX_GO_DB", path)
 
-	var out, errb bytes.Buffer
-	if code := run([]string{"extend", "10m"}, &out, &errb); code != 1 || out.Len() != 0 ||
-		errb.String() != "Error: no active session. Start one with \"timebox start\".\n" {
-		t.Fatalf("no active: code=%d out=%q err=%q", code, out.String(), errb.String())
+	const noSession = "Error: no session yet. Start one with \"timebox start\".\n"
+	const noExtend = "Error: no running or timed-up session to extend. Start one with \"timebox start\".\n"
+	if code, out, errs := runCLI("extend", "10m"); code != 1 || out != "" || errs != noExtend {
+		t.Fatalf("extend, no session: code=%d out=%q err=%q", code, out, errs)
+	}
+	if code, out, errs := runCLI("note", "x"); code != 1 || out != "" || errs != noSession {
+		t.Fatalf("note, no session: code=%d out=%q err=%q", code, out, errs)
+	}
+	if code, out, _ := runCLI("status"); code != 0 || out != "No sessions yet.\n" {
+		t.Fatalf("status, no session: code=%d out=%q", code, out)
+	}
+	if code, out, _ := runCLI("stop"); code != 0 || out != "No running session.\n" {
+		t.Fatalf("stop, no session: code=%d out=%q", code, out)
 	}
 
 	st, err := store.Open(path)
@@ -351,19 +331,25 @@ func TestRunExtend(t *testing.T) {
 	if _, err := st.Start("focus", 20*time.Minute, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	out.Reset()
-	errb.Reset()
-	if code := run([]string{"extend", "10m"}, &out, &errb); code != 0 || errb.Len() != 0 {
-		t.Fatalf("extend: code=%d err=%q", code, errb.String())
+	if code, out, errs := runCLI("start", "5m", "other"); code != 1 || out != "" ||
+		errs != "Error: a session is already active. Run \"timebox status\".\n" {
+		t.Fatalf("start while running: code=%d out=%q err=%q", code, out, errs)
 	}
-	cur, err := st.Active()
-	if err != nil {
-		t.Fatal(err)
+	if code, out, _ := runCLI("stop"); code != 0 || out != "Stopped \"focus\". Kept 0 note(s).\n" {
+		t.Fatalf("stop: code=%d out=%q", code, out)
 	}
-	if want := "Extended \"focus\" by 10m. Now ends at " + cur.EndsAt.Format(timeFmt) + ".\n"; out.String() != want {
-		t.Errorf("got %q, want %q", out.String(), want)
+
+	// The stopped session is still the one notes, status and log talk about.
+	if code, out, _ := runCLI("note", "late thought"); code != 0 || !strings.HasPrefix(out, "Saved note #1 at ") || !strings.HasSuffix(out, " to \"focus\".\n") {
+		t.Fatalf("note after stop: code=%d out=%q", code, out)
 	}
-	if got := cur.EndsAt.Sub(cur.StartedAt); got != 30*time.Minute {
-		t.Errorf("planned = %v, want 30m", got)
+	if code, out, _ := runCLI("status"); code != 0 || !strings.Contains(out, "Stopped at ") || !strings.Contains(out, "] late thought\n") {
+		t.Fatalf("status after stop: code=%d out=%q", code, out)
+	}
+	if code, out, errs := runCLI("extend", "10m"); code != 1 || out != "" || errs != noExtend {
+		t.Fatalf("extend after stop: code=%d out=%q err=%q", code, out, errs)
+	}
+	if code, out, _ := runCLI("stop"); code != 0 || out != "No running session.\n" {
+		t.Fatalf("second stop: code=%d out=%q", code, out)
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -20,11 +19,11 @@ import (
 )
 
 const usage = `Usage:
-  timebox start <duration> <name...>   start a session and run the countdown (e.g. 25m, 1h, 90s)
-  timebox extend <duration>            add time to the active session (e.g. 10m)
-  timebox note <text...>               save a timestamped note on the active session
-  timebox status                       show the active session and its notes
-  timebox stop                         stop the active session
+  timebox start <duration> <name...>   start a session and count down until time is up (e.g. 25m, 1h, 90s)
+  timebox extend <duration>            add time to the running or timed-up session and count down again (e.g. 10m)
+  timebox note <text...>               save a timestamped note on the most recent session, even after it ended
+  timebox status                       show the most recent session and its notes
+  timebox stop                         stop the running session early
   timebox log [window]                 show sessions and notes from the last 24h (or 3d, 36h, ...)
 `
 
@@ -98,27 +97,24 @@ func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout,
 		}
 		fmt.Fprintf(stdout, "Task: %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the session saved; use \"timebox note\" from another pane.\n",
 			s.Name, d, s.StartedAt.Format(timeFmt), s.EndsAt.Format(timeFmt))
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer cancel()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		return countdown(ctx, stdout, s, st.Active, ticker.C, systemNotify(stderr)), nil
+		return runCountdown(stdout, stderr, st, s), nil
 
 	case "extend":
 		s, err := st.Extend(d, time.Now())
 		if errors.Is(err, store.ErrNoActive) {
-			fmt.Fprintln(stderr, `Error: no active session. Start one with "timebox start".`)
+			fmt.Fprintln(stderr, `Error: no running or timed-up session to extend. Start one with "timebox start".`)
 			return 1, nil
 		}
 		if err != nil {
 			return 1, err
 		}
 		fmt.Fprintf(stdout, "Extended \"%s\" by %s. Now ends at %s.\n", s.Name, formatPlanned(d), s.EndsAt.Format(timeFmt))
+		return runCountdown(stdout, stderr, st, s), nil
 
 	case "note":
 		n, err := st.AddNote(text, time.Now())
-		if errors.Is(err, store.ErrNoActive) {
-			fmt.Fprintln(stderr, `Error: no active session. Start one with "timebox start".`)
+		if errors.Is(err, store.ErrNoSession) {
+			fmt.Fprintln(stderr, `Error: no session yet. Start one with "timebox start".`)
 			return 1, nil
 		}
 		if err != nil {
@@ -141,9 +137,9 @@ func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout,
 		fmt.Fprintf(stdout, "Saved note #%d at %s to \"%s\".\n", pos, n.CreatedAt.Format(timeFmt), s.Name)
 
 	case "status":
-		s, err := st.Active()
-		if errors.Is(err, store.ErrNoActive) {
-			fmt.Fprintln(stdout, "No active session.")
+		s, err := st.Latest()
+		if errors.Is(err, store.ErrNoSession) {
+			fmt.Fprintln(stdout, "No sessions yet.")
 			return 0, nil
 		}
 		if err != nil {
@@ -167,12 +163,12 @@ func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout,
 				return 1, err
 			}
 		}
-		fmt.Fprint(stdout, renderLog(sessions, notes, text))
+		fmt.Fprint(stdout, renderLog(sessions, notes, text, now))
 
 	case "stop":
 		s, err := st.Stop(time.Now())
 		if errors.Is(err, store.ErrNoActive) {
-			fmt.Fprintln(stdout, "No active session.")
+			fmt.Fprintln(stdout, "No running session.")
 			return 0, nil
 		}
 		if err != nil {
@@ -280,10 +276,7 @@ func formatClock(d time.Duration) string {
 
 func formatRemaining(d time.Duration) string {
 	s := ceilSeconds(d)
-	switch {
-	case s <= 0:
-		return "time is up"
-	case s >= 3600:
+	if s >= 3600 {
 		return fmt.Sprintf("%dh %02dm %02ds", s/3600, s/60%60, s%60)
 	}
 	return fmt.Sprintf("%dm %02ds", s/60, s%60)
@@ -292,8 +285,17 @@ func formatRemaining(d time.Duration) string {
 func renderStatus(s store.Session, notes []store.Note, now time.Time) string {
 	const full = "2006-01-02 15:04:05"
 	var b strings.Builder
-	fmt.Fprintf(&b, "Session: %s\nStarted: %s\nEnds: %s\nRemaining: %s\n",
-		s.Name, s.StartedAt.Local().Format(full), s.EndsAt.Local().Format(full), formatRemaining(s.EndsAt.Sub(now)))
+	fmt.Fprintf(&b, "Session: %s\nStarted: %s\nEnds: %s\n",
+		s.Name, s.StartedAt.Local().Format(full), s.EndsAt.Local().Format(full))
+	const carryOn = `(notes still go to this session until the next "timebox start")`
+	switch s.State(now) {
+	case store.Running:
+		fmt.Fprintf(&b, "Remaining: %s\n", formatRemaining(s.EndsAt.Sub(now)))
+	case store.TimeUp:
+		fmt.Fprintf(&b, "Time is up %s.\n", carryOn)
+	case store.Stopped:
+		fmt.Fprintf(&b, "Stopped at %s %s.\n", s.StoppedAt.Local().Format(timeFmt), carryOn)
+	}
 	fmt.Fprintf(&b, "Notes (%d):\n", len(notes))
 	if len(notes) == 0 {
 		b.WriteString("  (none)\n")
@@ -317,8 +319,9 @@ func formatPlanned(d time.Duration) string {
 }
 
 // renderLog prints sessions (newest first, as the store returns them) grouped
-// by local start date, each followed by its notes.
-func renderLog(sessions []store.Session, notes map[int64][]store.Note, window string) string {
+// by local start date, each followed by its notes. A timed-up session that was
+// never stopped ends at its deadline.
+func renderLog(sessions []store.Session, notes map[int64][]store.Note, window string, now time.Time) string {
 	if len(sessions) == 0 {
 		return fmt.Sprintf("No sessions in the last %s.\n", window)
 	}
@@ -333,9 +336,13 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 			fmt.Fprintln(&b, day)
 		}
 		span, state := s.StartedAt.Local().Format("15:04")+"-", ""
-		if s.StoppedAt == nil {
+		switch s.State(now) {
+		case store.Running:
 			state = "active, "
-		} else {
+		case store.TimeUp:
+			span += s.EndsAt.Local().Format("15:04")
+			state = "time up, "
+		case store.Stopped:
 			span += s.StoppedAt.Local().Format("15:04")
 		}
 		fmt.Fprintf(&b, "  %-11s  %s  (%s%s planned)\n", span, s.Name, state, formatPlanned(s.EndsAt.Sub(s.StartedAt)))
@@ -350,42 +357,46 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 	return b.String()
 }
 
-// countdown runs until the session is stopped or replaced, or ctx is done. The
-// deadline is re-read from the store every tick so an extension from another
-// pane takes effect. notified holds the deadline already announced as up, so
-// each deadline notifies once; it clears when the deadline moves past now.
-func countdown(ctx context.Context, out io.Writer, s store.Session, active func() (store.Session, error), tick <-chan time.Time, notify func(string)) int {
-	ends, notified := s.EndsAt, time.Time{}
-	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(ends.Sub(s.StartedAt)))
+// runCountdown counts down s until its deadline. It is the tail of both start
+// and extend, so each deadline gets exactly one live timer.
+func runCountdown(stdout, stderr io.Writer, st *store.Store, s store.Session) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	return countdown(ctx, stdout, st.Session, s, time.Now(), ticker.C, systemNotify(stderr))
+}
+
+// countdown runs until s's deadline passes, then notifies and returns 0, so
+// the shell is free for the next command. Each tick re-reads the session by id:
+// a stop ends the timer, and a moved deadline hands the countdown to the pane
+// that moved it, so only one live timer ever reminds. A fetch error (e.g. a
+// briefly locked DB) is transient; the timer keeps its last known values.
+func countdown(ctx context.Context, out io.Writer, fetch func(id int64) (store.Session, error), s store.Session, start time.Time, tick <-chan time.Time, notify func(string)) int {
+	deadline := s.EndsAt
+	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(deadline.Sub(start)))
 	for {
 		select {
 		case <-ctx.Done():
 			fmt.Fprintf(out, "\nTimer closed. Session \"%s\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n", s.Name)
 			return 130
 		case now := <-tick:
-			// Other errors (e.g. a briefly locked DB) are transient; keep the last known deadline.
-			cur, err := active()
-			if errors.Is(err, store.ErrNoActive) || (err == nil && cur.ID != s.ID) {
-				fmt.Fprintln(out, "\nSession stopped.")
+			if cur, err := fetch(s.ID); err == nil {
+				if cur.StoppedAt != nil {
+					fmt.Fprintln(out, "\nSession stopped.")
+					return 0
+				}
+				if !cur.EndsAt.Equal(deadline) {
+					fmt.Fprintf(out, "\nExtended to %s from another pane; the countdown continues there.\n", cur.EndsAt.Format(timeFmt))
+					return 0
+				}
+			}
+			if !now.Before(deadline) {
+				fmt.Fprintf(out, "\nTime is up: %s.\nAdd notes with \"timebox note\", run \"timebox extend 10m\" for more time, or \"timebox start\" the next session.\n", s.Name)
+				notify(s.Name)
 				return 0
 			}
-			if err == nil {
-				ends = cur.EndsAt
-			}
-			left := ends.Sub(now)
-			if left <= 0 {
-				if !ends.Equal(notified) {
-					fmt.Fprintf(out, "\nTime is up: %s. Run \"timebox extend <duration>\" or \"timebox stop\".\n", s.Name)
-					notify(s.Name)
-					notified = ends
-				}
-				continue
-			}
-			if !notified.IsZero() {
-				fmt.Fprintf(out, "\nExtended. Now ends at %s.\n", ends.Format(timeFmt))
-				notified = time.Time{}
-			}
-			fmt.Fprintf(out, "\rRemaining: %s ", formatClock(left))
+			fmt.Fprintf(out, "\rRemaining: %s ", formatClock(deadline.Sub(now)))
 		}
 	}
 }
@@ -394,23 +405,18 @@ func escapeAppleScript(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
 }
 
+// systemNotify starts the sound and the dialog without waiting on them, so the
+// CLI returns to the prompt while the dialog stays up.
 func systemNotify(stderr io.Writer) func(string) {
 	return func(name string) {
 		script := fmt.Sprintf(`display dialog "Time is up: %s" with title "Timebox" buttons {"OK"} default button "OK"`, escapeAppleScript(name))
-		cmds := [][]string{
+		for _, c := range [][]string{
 			{"/usr/bin/afplay", "/System/Library/Sounds/Glass.aiff"},
 			{"/usr/bin/osascript", "-e", script},
+		} {
+			if err := exec.Command(c[0], c[1:]...).Start(); err != nil {
+				fmt.Fprintf(stderr, "Warning: %s failed: %v\n", filepath.Base(c[0]), err)
+			}
 		}
-		var wg sync.WaitGroup
-		for _, c := range cmds {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := exec.Command(c[0], c[1:]...).Run(); err != nil {
-					fmt.Fprintf(stderr, "Warning: %s failed: %v\n", filepath.Base(c[0]), err)
-				}
-			}()
-		}
-		wg.Wait()
 	}
 }

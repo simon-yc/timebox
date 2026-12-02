@@ -80,8 +80,8 @@ func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 		t.Errorf("reopened StoppedAt = %v, want %v", got.StoppedAt, stopAt)
 	}
 	check(c, sess.ID)
-	if _, err := c.Active(); !errors.Is(err, ErrNoActive) {
-		t.Errorf("Active after stop: err = %v, want ErrNoActive", err)
+	if latest, err := c.Latest(); err != nil || latest.ID != sess.ID || latest.StoppedAt == nil {
+		t.Errorf("Latest after stop = %+v, %v; want stopped session %d", latest, err, sess.ID)
 	}
 }
 
@@ -89,14 +89,14 @@ func TestSessionLifecycleErrors(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
 	now := time.Now()
 
-	if _, err := s.AddNote("x", now); !errors.Is(err, ErrNoActive) {
-		t.Errorf("AddNote with nothing active: err = %v, want ErrNoActive", err)
+	if _, err := s.AddNote("x", now); !errors.Is(err, ErrNoSession) {
+		t.Errorf("AddNote with no session: err = %v, want ErrNoSession", err)
 	}
 	if _, err := s.Stop(now); !errors.Is(err, ErrNoActive) {
 		t.Errorf("Stop with nothing active: err = %v, want ErrNoActive", err)
 	}
-	if _, err := s.Active(); !errors.Is(err, ErrNoActive) {
-		t.Errorf("Active with nothing active: err = %v, want ErrNoActive", err)
+	if _, err := s.Latest(); !errors.Is(err, ErrNoSession) {
+		t.Errorf("Latest on an empty database: err = %v, want ErrNoSession", err)
 	}
 
 	first, err := s.Start("one", time.Hour, now)
@@ -106,8 +106,8 @@ func TestSessionLifecycleErrors(t *testing.T) {
 	if _, err := s.Start("two", time.Hour, now); !errors.Is(err, ErrActiveSession) {
 		t.Errorf("Start while active: err = %v, want ErrActiveSession", err)
 	}
-	if active, err := s.Active(); err != nil || active.ID != first.ID {
-		t.Errorf("Active = %+v, %v; want session %d", active, err, first.ID)
+	if latest, err := s.Latest(); err != nil || latest.ID != first.ID {
+		t.Errorf("Latest = %+v, %v; want session %d", latest, err, first.ID)
 	}
 	if _, err := s.AddNote("old", now); err != nil {
 		t.Fatalf("AddNote: %v", err)
@@ -137,6 +137,101 @@ func TestSessionLifecycleErrors(t *testing.T) {
 	}
 }
 
+func TestNotesFollowTheMostRecentSession(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+
+	first, err := s.Start("one", time.Hour, t0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := s.Stop(t0.Add(10 * time.Minute)); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	n, err := s.AddNote("after stop", t0.Add(11*time.Minute))
+	if err != nil || n.SessionID != first.ID {
+		t.Fatalf("note after stop: %+v, %v; want session %d", n, err, first.ID)
+	}
+
+	second, err := s.Start("two", time.Hour, t0.Add(12*time.Minute))
+	if err != nil {
+		t.Fatalf("Start after stop: %v", err)
+	}
+	n, err = s.AddNote("after start", t0.Add(13*time.Minute))
+	if err != nil || n.SessionID != second.ID {
+		t.Fatalf("note after start: %+v, %v; want session %d", n, err, second.ID)
+	}
+	if old, _ := s.Notes(first.ID); len(old) != 1 || old[0].Body != "after stop" {
+		t.Errorf("first session notes = %+v, want [after stop]", old)
+	}
+}
+
+func TestStartClosesTimedUpSession(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+
+	old, err := s.Start("old", 25*time.Minute, t0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := s.Start("early", time.Hour, t0.Add(25*time.Minute-time.Nanosecond)); !errors.Is(err, ErrActiveSession) {
+		t.Fatalf("Start before time-up: err = %v, want ErrActiveSession", err)
+	}
+	if got, _ := s.Session(old.ID); got.State(t0.Add(time.Minute)) != Running {
+		t.Fatalf("a rejected Start changed the running session: %+v", got)
+	}
+
+	// A late note still belongs to the timed-up session.
+	late := t0.Add(40 * time.Minute)
+	if got, _ := s.Latest(); got.State(late) != TimeUp {
+		t.Fatalf("state at %v = %v, want TimeUp", late, got.State(late))
+	}
+	if n, err := s.AddNote("late", late); err != nil || n.SessionID != old.ID {
+		t.Fatalf("late note: %+v, %v; want session %d", n, err, old.ID)
+	}
+
+	next, err := s.Start("next", time.Hour, late)
+	if err != nil {
+		t.Fatalf("Start after time-up: %v", err)
+	}
+	closed, err := s.Session(old.ID)
+	if err != nil {
+		t.Fatalf("Session: %v", err)
+	}
+	if closed.StoppedAt == nil || !closed.StoppedAt.Equal(old.EndsAt) {
+		t.Errorf("auto-closed StoppedAt = %v, want its EndsAt %v", closed.StoppedAt, old.EndsAt)
+	}
+	if latest, err := s.Latest(); err != nil || latest.ID != next.ID || latest.StoppedAt != nil {
+		t.Errorf("Latest = %+v, %v; want running session %d", latest, err, next.ID)
+	}
+	if n, err := s.AddNote("new", late); err != nil || n.SessionID != next.ID {
+		t.Errorf("note after start: %+v, %v; want session %d", n, err, next.ID)
+	}
+}
+
+func TestSessionState(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+	stopped := t0.Add(time.Minute)
+	run := Session{StartedAt: t0, EndsAt: t0.Add(time.Hour)}
+	end := Session{StartedAt: t0, EndsAt: t0.Add(time.Hour), StoppedAt: &stopped}
+	for _, c := range []struct {
+		s    Session
+		now  time.Time
+		want State
+	}{
+		{run, t0, Running},
+		{run, run.EndsAt.Add(-time.Nanosecond), Running},
+		{run, run.EndsAt, TimeUp},
+		{run, run.EndsAt.Add(time.Hour), TimeUp},
+		{end, t0, Stopped},
+		{end, end.EndsAt.Add(time.Hour), Stopped},
+	} {
+		if got := c.s.State(c.now); got != c.want {
+			t.Errorf("State(%v) = %v, want %v", c.now, got, c.want)
+		}
+	}
+}
+
 func TestRejectsEmptyInput(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
 	now := time.Now()
@@ -146,7 +241,7 @@ func TestRejectsEmptyInput(t *testing.T) {
 	if _, err := s.Start("ok", time.Hour, now); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if _, err := s.AddNote("", now); err == nil || errors.Is(err, ErrNoActive) {
+	if _, err := s.AddNote("", now); err == nil || errors.Is(err, ErrNoSession) {
 		t.Errorf("AddNote with empty body: err = %v, want a constraint error", err)
 	}
 }
@@ -255,8 +350,8 @@ func TestExtend(t *testing.T) {
 	if want := t0.Add(30 * time.Minute); got.ID != sess.ID || !got.EndsAt.Equal(want) {
 		t.Errorf("before time-up: id=%d EndsAt=%v, want id=%d %v", got.ID, got.EndsAt, sess.ID, want)
 	}
-	if active, err := a.Active(); err != nil || !active.EndsAt.Equal(got.EndsAt) {
-		t.Errorf("Active after extend = %+v, %v; want EndsAt %v", active, err, got.EndsAt)
+	if latest, err := a.Latest(); err != nil || !latest.EndsAt.Equal(got.EndsAt) {
+		t.Errorf("Latest after extend = %+v, %v; want EndsAt %v", latest, err, got.EndsAt)
 	}
 
 	// After time-up the extension counts from now (ends 10:30, now 10:45 -> 10:55).
