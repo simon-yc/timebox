@@ -232,3 +232,46 @@ func TestSessionsSince(t *testing.T) {
 		t.Errorf("SessionsSince(future) = %+v, %v; want empty", none, err)
 	}
 }
+
+func TestExtend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	a, b := open(t, path), open(t, path)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
+
+	if _, err := a.Extend(time.Minute, t0); !errors.Is(err, ErrNoActive) {
+		t.Fatalf("Extend with nothing active: err = %v, want ErrNoActive", err)
+	}
+
+	sess, err := a.Start("focus", 20*time.Minute, t0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Before time-up the extension adds to the existing end (10:20 -> 10:30).
+	got, err := b.Extend(10*time.Minute, t0.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("Extend before time-up: %v", err)
+	}
+	if want := t0.Add(30 * time.Minute); got.ID != sess.ID || !got.EndsAt.Equal(want) {
+		t.Errorf("before time-up: id=%d EndsAt=%v, want id=%d %v", got.ID, got.EndsAt, sess.ID, want)
+	}
+	if active, err := a.Active(); err != nil || !active.EndsAt.Equal(got.EndsAt) {
+		t.Errorf("Active after extend = %+v, %v; want EndsAt %v", active, err, got.EndsAt)
+	}
+
+	// After time-up the extension counts from now (ends 10:30, now 10:45 -> 10:55).
+	got, err = b.Extend(10*time.Minute, t0.Add(45*time.Minute))
+	if err != nil {
+		t.Fatalf("Extend after time-up: %v", err)
+	}
+	if want := t0.Add(55 * time.Minute); !got.EndsAt.Equal(want) {
+		t.Errorf("after time-up: EndsAt = %v, want %v", got.EndsAt, want)
+	}
+
+	if _, err := a.Stop(t0.Add(50 * time.Minute)); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := b.Extend(time.Minute, t0.Add(51*time.Minute)); !errors.Is(err, ErrNoActive) {
+		t.Errorf("Extend after stop: err = %v, want ErrNoActive", err)
+	}
+}

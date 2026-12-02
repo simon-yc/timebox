@@ -165,6 +165,19 @@ func (s *Store) Stop(now time.Time) (Session, error) {
 	return sess, err
 }
 
+// Extend moves the deadline of the active session d later. Before time-up it
+// adds to the existing end; after time-up it counts from now. One UPDATE keeps
+// that atomic against a concurrent stop or extend.
+func (s *Store) Extend(d time.Duration, now time.Time) (Session, error) {
+	sess, err := scanSession(s.db.QueryRow(
+		`UPDATE sessions SET ends_at = max(ends_at, ?) + ? WHERE stopped_at IS NULL RETURNING `+sessionCols,
+		now.UnixNano(), int64(d)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNoActive
+	}
+	return sess, err
+}
+
 func (s *Store) Session(id int64) (Session, error) {
 	sess, err := scanSession(s.db.QueryRow(
 		`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, id))

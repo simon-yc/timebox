@@ -21,6 +21,7 @@ import (
 
 const usage = `Usage:
   timebox start <duration> <name...>   start a session and run the countdown (e.g. 25m, 1h, 90s)
+  timebox extend <duration>            add time to the active session (e.g. 10m)
   timebox note <text...>               save a timestamped note on the active session
   timebox status                       show the active session and its notes
   timebox stop                         stop the active session
@@ -45,6 +46,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "start":
 		d, text, err = parseStart(rest)
+	case "extend":
+		d, err = parseExtend(rest)
 	case "note":
 		text, err = parseNote(rest)
 	case "log":
@@ -100,6 +103,17 @@ func dispatch(cmd string, d time.Duration, text string, st *store.Store, stdout,
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		return countdown(ctx, stdout, s, st.Active, ticker.C, systemNotify(stderr)), nil
+
+	case "extend":
+		s, err := st.Extend(d, time.Now())
+		if errors.Is(err, store.ErrNoActive) {
+			fmt.Fprintln(stderr, `Error: no active session. Start one with "timebox start".`)
+			return 1, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(stdout, "Extended \"%s\" by %s. Now ends at %s.\n", s.Name, formatPlanned(d), s.EndsAt.Format(timeFmt))
 
 	case "note":
 		n, err := st.AddNote(text, time.Now())
@@ -191,18 +205,33 @@ func parseStart(args []string) (time.Duration, string, error) {
 	if len(args) == 0 {
 		return 0, "", errors.New("start needs a duration and a name")
 	}
-	d, err := time.ParseDuration(args[0])
+	d, err := parseDuration(args[0])
 	if err != nil {
-		return 0, "", fmt.Errorf("invalid duration %q (try 25m, 1h, 90s)", args[0])
-	}
-	if d <= 0 {
-		return 0, "", errors.New("duration must be greater than zero")
+		return 0, "", err
 	}
 	name := strings.TrimSpace(strings.Join(args[1:], " "))
 	if name == "" {
 		return 0, "", errors.New("start needs a name")
 	}
 	return d, name, nil
+}
+
+func parseExtend(args []string) (time.Duration, error) {
+	if len(args) != 1 {
+		return 0, errors.New("extend takes exactly one duration")
+	}
+	return parseDuration(args[0])
+}
+
+func parseDuration(arg string) (time.Duration, error) {
+	d, err := time.ParseDuration(arg)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q (try 25m, 1h, 90s)", arg)
+	}
+	if d <= 0 {
+		return 0, errors.New("duration must be greater than zero")
+	}
+	return d, nil
 }
 
 func parseNote(args []string) (string, error) {
@@ -321,25 +350,40 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 	return b.String()
 }
 
+// countdown runs until the session is stopped or replaced, or ctx is done. The
+// deadline is re-read from the store every tick so an extension from another
+// pane takes effect. notified holds the deadline already announced as up, so
+// each deadline notifies once; it clears when the deadline moves past now.
 func countdown(ctx context.Context, out io.Writer, s store.Session, active func() (store.Session, error), tick <-chan time.Time, notify func(string)) int {
-	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(s.EndsAt.Sub(s.StartedAt)))
+	ends, notified := s.EndsAt, time.Time{}
+	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(ends.Sub(s.StartedAt)))
 	for {
 		select {
 		case <-ctx.Done():
 			fmt.Fprintf(out, "\nTimer closed. Session \"%s\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n", s.Name)
 			return 130
 		case now := <-tick:
-			// Other errors (e.g. a briefly locked DB) are transient; keep counting.
+			// Other errors (e.g. a briefly locked DB) are transient; keep the last known deadline.
 			cur, err := active()
 			if errors.Is(err, store.ErrNoActive) || (err == nil && cur.ID != s.ID) {
 				fmt.Fprintln(out, "\nSession stopped.")
 				return 0
 			}
-			left := s.EndsAt.Sub(now)
+			if err == nil {
+				ends = cur.EndsAt
+			}
+			left := ends.Sub(now)
 			if left <= 0 {
-				fmt.Fprintf(out, "\nTime is up: %s\n", s.Name)
-				notify(s.Name)
-				return 0
+				if !ends.Equal(notified) {
+					fmt.Fprintf(out, "\nTime is up: %s. Run \"timebox extend <duration>\" or \"timebox stop\".\n", s.Name)
+					notify(s.Name)
+					notified = ends
+				}
+				continue
+			}
+			if !notified.IsZero() {
+				fmt.Fprintf(out, "\nExtended. Now ends at %s.\n", ends.Format(timeFmt))
+				notified = time.Time{}
 			}
 			fmt.Fprintf(out, "\rRemaining: %s ", formatClock(left))
 		}

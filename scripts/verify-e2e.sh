@@ -58,4 +58,20 @@ echo "\$ timebox log"; echo "$LOG"; echo
 echo "$LOG" | grep -A2 'Write the report' | tail -2 | sed 's/.*] //' | paste -sd, - | grep -qx 'first update,second update' || fail "log notes out of order"
 "$TB" log 1m0x >/dev/null 2>&1 && fail "bad window accepted"
 
+echo "== 5. extend from another process; the timer pane keeps the same session (stays short of time-up)"
+"$TB" start 10m "Extend me" >"$WORK/timer3.log" 2>&1 &
+TIMER=$!
+wait_active "Extend me"
+run "$TB" extend 5m
+STATUS=$("$TB" status)
+echo "\$ timebox status"; echo "$STATUS"; echo
+echo "$STATUS" | grep -Eq 'Remaining: 1[4-5]m ' || fail "status remaining not over 14m after extend"
+LOG=$("$TB" log)
+echo "\$ timebox log"; echo "$LOG"; echo
+echo "$LOG" | grep -q 'Extend me  (active, 15m planned)' || fail "log does not show 15m planned"
+run "$TB" stop
+wait "$TIMER" || fail "timer exited non-zero after extend"
+TIMER=
+"$TB" extend 5m >/dev/null 2>&1 && fail "extend with no active session accepted"
+
 echo "PASS"
