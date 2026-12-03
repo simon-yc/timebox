@@ -14,7 +14,7 @@ timebox stop                             # end the running session early
 timebox log [window]                     # newest sessions first, with notes, from the last 24h (or 3d, 36h, ...)
 ```
 
-Durations use Go syntax (`90s`, `25m`, `1h30m`). `log` also accepts whole days (`3d`).
+Durations use Go syntax (`90s`, `25m`, `1h30m`) and must be whole seconds from `1s` to `24h`. `log` also accepts whole days (`3d`). `-h` or `--help` after any command prints usage and does nothing else.
 
 A session is running until its end, then time-up until you start the next one or stop it. When time runs out the countdown plays a sound, shows a dialog, and exits on its own, so the pane is ready for your next command. The session is not stopped yet, so you can still add notes about the block that just ended.
 

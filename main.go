@@ -29,6 +29,8 @@ const usage = `Usage:
 
 const timeFmt = "15:04:05"
 
+const maxWindow = 24 * time.Hour
+
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -37,6 +39,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	cmd, rest := args[0], args[1:]
+	if n := len(rest); n > 0 && (rest[n-1] == "-h" || rest[n-1] == "--help") {
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
 	var (
 		d    time.Duration
 		text string
@@ -205,7 +211,7 @@ func parseStart(args []string) (time.Duration, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	name := strings.TrimSpace(strings.Join(args[1:], " "))
+	name := strings.Join(strings.Fields(strings.Join(args[1:], " ")), " ")
 	if name == "" {
 		return 0, "", errors.New("start needs a name")
 	}
@@ -219,13 +225,16 @@ func parseExtend(args []string) (time.Duration, error) {
 	return parseDuration(args[0])
 }
 
+// parseDuration parses a timed window for start and extend. Whole seconds keep
+// the clock and "planned" displays exact, and the 24h cap keeps the nanosecond
+// arithmetic in the store far from overflow.
 func parseDuration(arg string) (time.Duration, error) {
 	d, err := time.ParseDuration(arg)
 	if err != nil {
 		return 0, fmt.Errorf("invalid duration %q (try 25m, 1h, 90s)", arg)
 	}
-	if d <= 0 {
-		return 0, errors.New("duration must be greater than zero")
+	if d%time.Second != 0 || d < time.Second || d > maxWindow {
+		return 0, errors.New("duration must be whole seconds between 1s and 24h")
 	}
 	return d, nil
 }
@@ -301,9 +310,18 @@ func renderStatus(s store.Session, notes []store.Note, now time.Time) string {
 		b.WriteString("  (none)\n")
 	}
 	for _, n := range notes {
-		fmt.Fprintf(&b, "  [%s] %s\n", n.CreatedAt.Local().Format(timeFmt), n.Body)
+		b.WriteString(noteLine("  ", n))
 	}
 	return b.String()
+}
+
+// noteLine renders a note as "<indent>[HH:MM:SS] body". Continuation lines of a
+// multi-line body are indented under the first line's text, so a note can never
+// look like a new entry. A bare \r would redraw the line, so it breaks one too.
+func noteLine(indent string, n store.Note) string {
+	prefix := fmt.Sprintf("%s[%s] ", indent, n.CreatedAt.Local().Format(timeFmt))
+	pad := "\n" + strings.Repeat(" ", len(prefix))
+	return prefix + strings.NewReplacer("\r\n", pad, "\r", pad, "\n", pad).Replace(n.Body) + "\n"
 }
 
 // formatPlanned renders d compactly: 25m, 1h30m, 1m30s.
@@ -351,7 +369,7 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 			b.WriteString("    (no notes)\n")
 		}
 		for _, n := range ns {
-			fmt.Fprintf(&b, "    [%s] %s\n", n.CreatedAt.Local().Format(timeFmt), n.Body)
+			b.WriteString(noteLine("    ", n))
 		}
 	}
 	return b.String()
@@ -362,36 +380,42 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 func runCountdown(stdout, stderr io.Writer, st *store.Store, s store.Session) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	return countdown(ctx, stdout, st.Session, s, time.Now(), ticker.C, systemNotify(stderr))
+	return countdown(ctx, stdout, st.Session, s, time.Now(), time.After, systemNotify(stderr))
 }
 
 // countdown runs until s's deadline passes, then notifies and returns 0, so
-// the shell is free for the next command. Each tick re-reads the session by id:
-// a stop ends the timer, and a moved deadline hands the countdown to the pane
-// that moved it, so only one live timer ever reminds. A fetch error (e.g. a
-// briefly locked DB) is transient; the timer keeps its last known values.
-func countdown(ctx context.Context, out io.Writer, fetch func(id int64) (store.Session, error), s store.Session, start time.Time, tick <-chan time.Time, notify func(string)) int {
+// the shell is free for the next command. wait(d) returns a channel that yields
+// the time after d; each loop waits one second, or less when the deadline is
+// nearer, so the timer wakes at the deadline rather than a tick after it. Each
+// wake re-reads the session by id: a stop ends the timer, and a moved deadline
+// hands the countdown to the pane that moved it, so only one live timer ever
+// reminds. A session closed at or after this deadline, which is what a later
+// start does to a timed-up session, counts as time-up, so that start cannot eat
+// the reminder. A fetch error (e.g. a briefly locked DB) is transient; the timer
+// keeps its last known values.
+func countdown(ctx context.Context, out io.Writer, fetch func(id int64) (store.Session, error), s store.Session, start time.Time, wait func(time.Duration) <-chan time.Time, notify func(string)) int {
 	deadline := s.EndsAt
 	fmt.Fprintf(out, "\rRemaining: %s ", formatClock(deadline.Sub(start)))
-	for {
+	for now := start; ; {
 		select {
 		case <-ctx.Done():
 			fmt.Fprintf(out, "\nTimer closed. Session \"%s\" is still active; use \"timebox note\", \"timebox status\", or \"timebox stop\".\n", s.Name)
 			return 130
-		case now := <-tick:
+		case now = <-wait(min(time.Second, deadline.Sub(now))):
+			timeUp := !now.Before(deadline)
 			if cur, err := fetch(s.ID); err == nil {
-				if cur.StoppedAt != nil {
+				switch {
+				case cur.StoppedAt != nil && cur.EndsAt.Equal(deadline) && !cur.StoppedAt.Before(deadline):
+					timeUp = true
+				case cur.StoppedAt != nil:
 					fmt.Fprintln(out, "\nSession stopped.")
 					return 0
-				}
-				if !cur.EndsAt.Equal(deadline) {
+				case !cur.EndsAt.Equal(deadline):
 					fmt.Fprintf(out, "\nExtended to %s from another pane; the countdown continues there.\n", cur.EndsAt.Format(timeFmt))
 					return 0
 				}
 			}
-			if !now.Before(deadline) {
+			if timeUp {
 				fmt.Fprintf(out, "\nTime is up: %s.\nAdd notes with \"timebox note\", run \"timebox extend 10m\" for more time, or \"timebox start\" the next session.\n", s.Name)
 				notify(s.Name)
 				return 0
