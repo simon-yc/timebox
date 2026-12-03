@@ -666,13 +666,13 @@ func TestStartSwitchesAndResumesFromCLI(t *testing.T) {
 	}
 
 	code, out, errs := beginCLI(t, st, at(0), "", "1h", "review", "PR")
-	if code != 0 || errs != "" || out != header(1, "review PR", "1h0m0s", at(0), at(60)) {
+	if code != 0 || errs != "" || out != header(1, "review PR", "1h", at(0), at(60)) {
 		t.Fatalf("first start: code=%d out=%q err=%q", code, out, errs)
 	}
 
 	// Starting another task 12m in stops the first one there.
 	code, out, errs = beginCLI(t, st, at(12), "", "25m", "write", "the", "report")
-	want := "Stopped #1 \"review PR\" after 12m (total 12m).\n" + header(2, "write the report", "25m0s", at(12), at(37))
+	want := "Stopped #1 \"review PR\" after 12m (total 12m).\n" + header(2, "write the report", "25m", at(12), at(37))
 	if code != 0 || errs != "" || out != want {
 		t.Fatalf("switch: code=%d out=%q err=%q\nwant %q", code, out, errs, want)
 	}
@@ -685,7 +685,7 @@ func TestStartSwitchesAndResumesFromCLI(t *testing.T) {
 
 	// A lone number resumes that task and reports what it stopped.
 	code, out, errs = beginCLI(t, st, at(20), "", "10m", "#1")
-	want = "Stopped #2 \"write the report\" after 8m (total 8m).\n" + header(1, "review PR", "10m0s", at(20), at(30))
+	want = "Stopped #2 \"write the report\" after 8m (total 8m).\n" + header(1, "review PR", "10m", at(20), at(30))
 	if code != 0 || errs != "" || out != want {
 		t.Fatalf("resume: code=%d out=%q err=%q\nwant %q", code, out, errs, want)
 	}
@@ -709,7 +709,7 @@ func TestStartSwitchesAndResumesFromCLI(t *testing.T) {
 
 	// A time-up window closes at its deadline, quietly.
 	code, out, _ = beginCLI(t, st, at(45), "", "10m", "next", "up")
-	if code != 0 || out != header(3, "next up", "10m0s", at(45), at(55)) {
+	if code != 0 || out != header(3, "next up", "10m", at(45), at(55)) {
 		t.Fatalf("after time-up: code=%d out=%q", code, out)
 	}
 	if ws := mustWindows(t, st, 1); ws[1].StoppedAt == nil || !ws[1].StoppedAt.Equal(at(30)) {

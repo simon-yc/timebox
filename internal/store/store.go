@@ -135,15 +135,17 @@ CREATE INDEX notes_by_task ON notes(task_id, id);
 
 // upgradeV1 moves the sessions and notes tables of the first two schema
 // versions into schema. Each session becomes a task with one window, and ids
-// carry over. %s is the planned_ns expression: the column itself where
-// version 1 had it, else the recorded span.
+// carry over. A stopped_at before its started_at, which a backwards clock step
+// could record, is raised to started_at (max is NULL for an open session). %s
+// is the planned_ns expression: the column itself where version 1 had it, else
+// the recorded span.
 const upgradeV1 = `
 ALTER TABLE sessions RENAME TO old_sessions;
 ALTER TABLE notes RENAME TO old_notes;
 ` + schema + `
 INSERT INTO tasks(id, name) SELECT id, name FROM old_sessions;
 INSERT INTO windows(id, task_id, started_at, ends_at, stopped_at, planned_ns)
-	SELECT id, id, started_at, ends_at, stopped_at, %s FROM old_sessions ORDER BY id;
+	SELECT id, id, started_at, ends_at, max(started_at, stopped_at), %s FROM old_sessions ORDER BY id;
 INSERT INTO notes(id, task_id, created_at, body)
 	SELECT id, session_id, created_at, body FROM old_notes ORDER BY id;
 DROP TABLE old_notes;
@@ -199,8 +201,10 @@ type runner interface {
 // migrate brings the database to schemaVersion in one transaction. The version
 // is checked again inside it, so of two processes opening the same old database
 // one migrates and the other finds nothing to do. The transaction holds the
-// write lock from its start, so the backup of an old database is made under it
-// and holds exactly the data the upgrade starts from.
+// write lock from its start. An old database is backed up only after every
+// migration statement has succeeded and before the commit, so a failed upgrade
+// leaves neither a changed database nor a backup, and the backup, written from
+// another connection, holds the committed data the upgrade started from.
 func migrate(db *sql.DB, path string) error {
 	if v, err := userVersion(db); err != nil || v >= schemaVersion {
 		return err
@@ -213,16 +217,25 @@ func migrate(db *sql.DB, path string) error {
 	if v, err := userVersion(tx); err != nil || v >= schemaVersion {
 		return err
 	}
+	tasks, err := hasTable(tx, "tasks")
+	if err != nil {
+		return err
+	}
+	windows, err := hasTable(tx, "windows")
+	if err != nil {
+		return err
+	}
 	old, err := hasTable(tx, "sessions")
 	if err != nil {
 		return err
 	}
-	if !old {
+	upgrade := false
+	switch {
+	case tasks && windows: // current tables with a lost version, as after a restore: only stamp it
+	case !old:
 		_, err = tx.Exec(schema)
-	} else {
-		if err := backup(db, path); err != nil {
-			return fmt.Errorf("back up before upgrade: %w", err)
-		}
+	default:
+		upgrade = true
 		var planned int
 		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'planned_ns'`).Scan(&planned); err != nil {
 			return err
@@ -239,6 +252,11 @@ func migrate(db *sql.DB, path string) error {
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return err
 	}
+	if upgrade {
+		if err := backup(db, path); err != nil {
+			return fmt.Errorf("back up before upgrade: %w", err)
+		}
+	}
 	return tx.Commit()
 }
 
@@ -253,11 +271,13 @@ func hasTable(q runner, name string) (has bool, err error) {
 }
 
 // backup writes a full copy of the database next to it as <path>.pre-v2.bak, or
-// as <path>.pre-v2.<unix-seconds>.bak when that name is taken, so it never skips
-// or overwrites one. The copy is made under a temporary name and linked into
-// place, so a crash never leaves a half-written backup behind. Temporary files
-// that an earlier crash left are removed first, which is safe because the caller
-// holds the write lock that every migration needs.
+// as <path>.pre-v2.<unix-seconds>.bak when that name is taken, or with -2, -3,
+// ... after the seconds, so it never overwrites a backup and a taken name never
+// fails it. The copy is made under a temporary name and linked into place, so a
+// crash never leaves a half-written backup behind. Temporary files that an
+// earlier crash left are removed first, which is safe because the caller holds
+// the write lock that every migration needs. db must be a different connection
+// from the caller's transaction: it still sees the data from before it.
 func backup(db *sql.DB, path string) error {
 	tmpPrefix := filepath.Base(path) + ".pre-v2.bak.tmp"
 	dir := filepath.Dir(path)
@@ -281,11 +301,19 @@ func backup(db *sql.DB, path string) error {
 	if _, err := db.Exec(`VACUUM INTO '` + strings.ReplaceAll(f.Name(), "'", "''") + `'`); err != nil {
 		return err
 	}
-	dst := path + ".pre-v2.bak"
-	if _, err := os.Lstat(dst); err == nil {
-		dst = fmt.Sprintf("%s.pre-v2.%d.bak", path, time.Now().Unix())
+	unix := time.Now().Unix()
+	for i := 0; ; i++ {
+		dst := path + ".pre-v2.bak"
+		switch {
+		case i == 1:
+			dst = fmt.Sprintf("%s.pre-v2.%d.bak", path, unix)
+		case i > 1:
+			dst = fmt.Sprintf("%s.pre-v2.%d-%d.bak", path, unix, i)
+		}
+		if err := os.Link(f.Name(), dst); !errors.Is(err, os.ErrExist) {
+			return err
+		}
 	}
-	return os.Link(f.Name(), dst)
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -386,12 +414,13 @@ func (s *Store) Extend(d time.Duration) (t Task, w Window, err error) {
 }
 
 // Stop ends the open window. A time-up window that was never closed
-// counts as open.
+// counts as open. A clock stepped back before the window started stops it at
+// its start, so its length is 0, never negative.
 func (s *Store) Stop() (t Task, w Window, err error) {
 	err = s.update(func(tx *sql.Tx, now time.Time) error {
 		var err error
 		w, err = scanWindow(tx.QueryRow(
-			`UPDATE windows SET stopped_at = ? WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
+			`UPDATE windows SET stopped_at = max(started_at, ?) WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoRunning
 		}
@@ -405,10 +434,11 @@ func (s *Store) Stop() (t Task, w Window, err error) {
 }
 
 // closeOpen closes the open window, if there is one, at now, or at its deadline
-// when that has passed. ok reports whether there was one.
+// when that has passed. ok reports whether there was one. Like Stop, it never
+// stops a window before it started, so a clock stepped back leaves length 0.
 func closeOpen(tx *sql.Tx, now time.Time) (w Window, ok bool, err error) {
 	w, err = scanWindow(tx.QueryRow(
-		`UPDATE windows SET stopped_at = min(ends_at, ?) WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
+		`UPDATE windows SET stopped_at = max(started_at, min(ends_at, ?)) WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Window{}, false, nil
 	}

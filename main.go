@@ -284,7 +284,7 @@ func begin(req request, st *store.Store, in io.Reader, stdout, stderr io.Writer)
 			sw.Task.ID, sw.Task.Name, formatDuration(sw.Window.StoppedAt.Sub(sw.Window.StartedAt)), formatDuration(sw.Task.Total))
 	}
 	fmt.Fprintf(stdout, "Task: #%d %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the task saved; use \"timebox note\" from another pane.\n",
-		t.ID, t.Name, req.d, w.StartedAt.Format(timeFmt), w.EndsAt.Format(timeFmt))
+		t.ID, t.Name, formatDuration(req.d), w.StartedAt.Format(timeFmt), w.EndsAt.Format(timeFmt))
 	return t, w, 0, nil
 }
 

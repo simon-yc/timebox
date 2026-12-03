@@ -18,7 +18,7 @@ timebox show 3                           # one task: today and total time, every
 timebox log [window]                     # tasks with ids, totals and all notes, from the last 24h (or 3d, 36h, ...)
 ```
 
-Durations use Go syntax (`90s`, `25m`, `1h30m`) and must be whole seconds from `1s` to `2h`. That cap applies to each `start` and each `extend`, so a forgotten timer ends within two hours. `log` also accepts whole days (`3d`). `-h` or `--help` after any command prints usage and does nothing else.
+Durations use Go syntax (`90s`, `25m`, `1h30m`) and must be whole seconds from `1s` to `2h`. The cap is per command: extending a running window adds to it, so a forgotten timer ends at most two hours after the last `start` or `extend`. `log` also accepts whole days (`3d`). `-h` or `--help` after any command prints usage and does nothing else.
 
 Every new task gets an id, shown by `start`, `status`, `tasks`, `show` and `log`. A task is the sum of its timed windows: `start` opens one, and `extend` adds time. Idle gaps never count. A window stopped early counts only the time that elapsed, and a running window counts in full until it ends (`status`, `tasks` and `log` label it `running`). `tasks` also shows today's time, from windows that started since local midnight.
 
@@ -32,6 +32,6 @@ Only one window runs at a time. When it runs out, the countdown plays a sound, s
 
 Ctrl+C or closing the timer pane does not stop the timer; keep adding notes, check `status`, and run `stop` when done.
 
-The database is `~/.local/share/timebox-go/timebox.sqlite3`. Set `TIMEBOX_GO_DB` to use another path. The first run of this version upgrades an older database in place, turning each session into a task with one window and keeping ids and notes. Before changing anything it writes a full copy next to the database as `timebox.sqlite3.pre-v2.bak`, which you can delete once you are happy. If that file already exists it is kept, and the copy goes to `timebox.sqlite3.pre-v2.<unix-seconds>.bak` instead.
+The database is `~/.local/share/timebox-go/timebox.sqlite3`. Set `TIMEBOX_GO_DB` to use another path. The first run of this version upgrades an older database in place, turning each session into a task with one window and keeping ids and notes. Before changing anything it writes a full copy next to the database as `timebox.sqlite3.pre-v2.bak`, which you can delete once you are happy. If that file already exists it is kept, and the copy goes to `timebox.sqlite3.pre-v2.<unix-seconds>.bak` (with `-2`, `-3`, ... added if that is taken too). An upgrade that fails changes nothing and writes no backup.
 
 To check the real binary end to end against a throwaway database, run `scripts/verify-e2e.sh`.

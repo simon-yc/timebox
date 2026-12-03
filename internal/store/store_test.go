@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -750,10 +752,11 @@ func TestOpenMigratesOldDatabases(t *testing.T) {
 		name        string
 		withPlanned bool
 		oneTotal    time.Duration
+		version     int
 	}{
 		// v1 recorded planned_ns; v0 only had the span, which for session 1 includes the idle gap.
-		{"v1 with planned_ns", true, 30 * time.Minute},
-		{"v0 without planned_ns", false, 45 * time.Minute},
+		{"v1 with planned_ns", true, 30 * time.Minute, 1},
+		{"v0 without planned_ns", false, 45 * time.Minute, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "timebox.db")
@@ -768,6 +771,13 @@ func TestOpenMigratesOldDatabases(t *testing.T) {
 			}
 			if n := rawCount(t, bak, `SELECT count(*) FROM notes WHERE session_id IN (1, 4)`); n != 3 {
 				t.Errorf("backup has %d notes, want 3", n)
+			}
+			// The backup is taken before the commit but holds the old schema.
+			if n := rawCount(t, bak, `PRAGMA user_version`); n != c.version {
+				t.Errorf("backup user_version = %d, want %d", n, c.version)
+			}
+			if n := rawCount(t, bak, `SELECT count(*) FROM sqlite_master WHERE name IN ('tasks', 'windows', 'old_sessions')`); n != 0 {
+				t.Errorf("backup has %d new-schema tables, want none", n)
 			}
 			if n := rawCount(t, path, `PRAGMA user_version`); n != schemaVersion {
 				t.Errorf("user_version = %d, want %d", n, schemaVersion)
@@ -926,5 +936,169 @@ func TestFreshDatabaseHasNoBackup(t *testing.T) {
 	}
 	if n := rawCount(t, path, `PRAGMA user_version`); n != schemaVersion {
 		t.Errorf("user_version = %d, want %d", n, schemaVersion)
+	}
+}
+
+// copyV2 builds a version 2 database with one stopped window and a note, then
+// sets its user_version to v, as a restore or PRAGMA tampering could.
+func copyV2(t *testing.T, path string, v int) {
+	t.Helper()
+	clk := &clock{t0}
+	s := openAt(t, path, clk)
+	if _, _, _, err := s.at(t0).Start("kept", nil, 25*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNote("kept note"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.at(t0.Add(5 * time.Minute)).Stop(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenStampsCurrentTablesWithALostVersion(t *testing.T) {
+	for _, v := range []int{0, 1} {
+		path := filepath.Join(t.TempDir(), "timebox.db")
+		copyV2(t, path, v)
+		if n := rawCount(t, path, `PRAGMA user_version`); n != v {
+			t.Fatalf("setup user_version = %d, want %d", n, v)
+		}
+		s := open(t, path)
+		if got, err := s.Task(1); err != nil || got.Name != "kept" || got.Total != 5*time.Minute {
+			t.Errorf("v%d: task 1 = %+v, %v; want kept, 5m", v, got, err)
+		}
+		if notes, err := s.Notes(1); err != nil || len(notes) != 1 || notes[0].Body != "kept note" {
+			t.Errorf("v%d: notes = %+v, %v", v, notes, err)
+		}
+		if n := rawCount(t, path, `PRAGMA user_version`); n != schemaVersion {
+			t.Errorf("v%d: user_version = %d, want %d", v, n, schemaVersion)
+		}
+		if baks, _ := filepath.Glob(path + ".pre-v2*"); len(baks) != 0 {
+			t.Errorf("v%d: backups written: %v", v, baks)
+		}
+	}
+}
+
+// TestBackwardsClockNeverRecordsNegativeWindows steps the clock back before a
+// window's start, for Stop and for the stop inside a Start switch.
+func TestBackwardsClockNeverRecordsNegativeWindows(t *testing.T) {
+	for _, back := range []time.Duration{10 * time.Minute, 3 * time.Second} {
+		for _, how := range []string{"stop", "switch"} {
+			s := tempStore(t)
+			if _, _, _, err := s.at(t0).Start("a", nil, 25*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			now := t0.Add(-back)
+			switch how {
+			case "stop":
+				if _, _, err := s.at(now).Stop(); err != nil {
+					t.Fatal(err)
+				}
+			case "switch":
+				if _, _, sw, err := s.at(now).Start("b", nil, 25*time.Minute); err != nil || sw == nil {
+					t.Fatalf("switch = %+v, %v", sw, err)
+				} else if sw.Task.Total != 0 || sw.Window.Length() != 0 {
+					t.Errorf("%v %s: switched total %v length %v, want 0", back, how, sw.Task.Total, sw.Window.Length())
+				}
+			}
+			ws, err := s.Windows(1)
+			if err != nil || len(ws) != 1 || ws[0].StoppedAt == nil {
+				t.Fatalf("windows = %+v, %v", ws, err)
+			}
+			if ws[0].Length() != 0 || ws[0].StoppedAt.Before(ws[0].StartedAt) {
+				t.Errorf("%v %s: window %+v has length %v", back, how, ws[0], ws[0].Length())
+			}
+			if got, err := s.Task(1); err != nil || got.Total != 0 {
+				t.Errorf("%v %s: total = %v, %v; want 0", back, how, got.Total, err)
+			}
+		}
+	}
+}
+
+// TestMigrationClampsAWindowStoppedBeforeItStarted checks a version 1 session
+// that a backwards clock step stopped before its start migrates to length 0.
+func TestMigrationClampsAWindowStoppedBeforeItStarted(t *testing.T) {
+	for _, withPlanned := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "timebox.db")
+		seedV1(t, path, withPlanned)
+		raw, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := `INSERT INTO sessions(id, name, started_at, ends_at, stopped_at) VALUES (3, 'backwards', 1700010000000000000, 1700011500000000000, 1700009400000000000)`
+		if withPlanned {
+			q = `INSERT INTO sessions(id, name, started_at, ends_at, stopped_at, planned_ns) VALUES (3, 'backwards', 1700010000000000000, 1700011500000000000, 1700009400000000000, 1500000000000)`
+		}
+		_, err = raw.Exec(q)
+		raw.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := open(t, path)
+		got, err := s.Task(3)
+		if err != nil || got.Total != 0 {
+			t.Errorf("planned=%v: task 3 = %+v, %v; want total 0", withPlanned, got, err)
+		}
+		if w, err := s.Window(3); err != nil || w.Length() != 0 || w.StoppedAt == nil || w.StoppedAt.Before(w.StartedAt) {
+			t.Errorf("planned=%v: window 3 = %+v, %v; want length 0", withPlanned, w, err)
+		}
+	}
+}
+
+// TestFailedMigrationLeavesNoBackupAndReportsTheError uses an orphan note,
+// which breaks the foreign key during the upgrade.
+func TestFailedMigrationLeavesNoBackupAndReportsTheError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	seedV1(t, path, true)
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`INSERT INTO notes(session_id, created_at, body) VALUES (99, 1, 'orphan')`)
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		_, err := Open(path)
+		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") || strings.Contains(err.Error(), "back up") {
+			t.Fatalf("Open #%d error = %v, want the foreign key error", i, err)
+		}
+		if baks, _ := filepath.Glob(path + ".pre-v2*"); len(baks) != 0 {
+			t.Fatalf("Open #%d left backups: %v", i, baks)
+		}
+		if n := rawCount(t, path, `PRAGMA user_version`); n != 1 {
+			t.Errorf("user_version = %d after failed upgrade, want 1", n)
+		}
+		if n := rawCount(t, path, `SELECT count(*) FROM sessions`); n != 3 {
+			t.Errorf("sessions = %d after failed upgrade, want 3", n)
+		}
+		if n := rawCount(t, path, `SELECT count(*) FROM sqlite_master WHERE name IN ('tasks', 'windows', 'old_sessions', 'old_notes')`); n != 0 {
+			t.Errorf("failed upgrade left %d new tables", n)
+		}
+	}
+}
+
+// TestBackupNamesNeverCollide takes more backups than there are plain names.
+func TestBackupNamesNeverCollide(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	s := open(t, path)
+	for range 4 {
+		if err := backup(s.db, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baks, _ := filepath.Glob(path + ".pre-v2*.bak")
+	if _, err := os.Stat(path + ".pre-v2.bak"); err != nil || len(baks) != 4 {
+		t.Errorf("backups = %v (%v), want .pre-v2.bak and 3 more", baks, err)
 	}
 }
