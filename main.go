@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/simon-yc/timebox/internal/store"
 )
 
@@ -50,9 +52,11 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, isTerminal(os.Stdin), os.Stdout, os.Stderr))
 }
 
+// isTerminal reports whether f is a terminal. A termios query tells one from
+// /dev/null, which is a character device too.
 func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlGetTermios)
+	return err == nil
 }
 
 // run executes one command line. in and tty are stdin and whether it is a
@@ -134,14 +138,14 @@ type request struct {
 func dispatch(cmd string, req request, st *store.Store, in io.Reader, stdout, stderr io.Writer) (int, error) {
 	switch cmd {
 	case "start":
-		t, w, code, err := begin(req, st, in, stdout, stderr, time.Now())
+		t, w, code, err := begin(req, st, in, stdout, stderr)
 		if code != 0 {
 			return code, err
 		}
 		return runCountdown(stdout, stderr, st, t.Name, w), nil
 
 	case "extend":
-		t, w, err := st.Extend(req.d, time.Now())
+		t, w, err := st.Extend(req.d)
 		if code, ok := reportRefusal(err, nil, stderr); ok {
 			return code, nil
 		}
@@ -152,7 +156,7 @@ func dispatch(cmd string, req request, st *store.Store, in io.Reader, stdout, st
 		return runCountdown(stdout, stderr, st, t.Name, w), nil
 
 	case "note":
-		n, err := st.AddNote(req.text, time.Now())
+		n, err := st.AddNote(req.text)
 		if errors.Is(err, store.ErrNoTask) {
 			fmt.Fprintln(stderr, noTask)
 			return 1, nil
@@ -232,7 +236,7 @@ func dispatch(cmd string, req request, st *store.Store, in io.Reader, stdout, st
 		fmt.Fprint(stdout, renderLog(tasks, notes, req.text, now, runningTask(st, now)))
 
 	case "stop":
-		t, _, err := st.Stop(time.Now())
+		t, _, err := st.Stop()
 		if errors.Is(err, store.ErrNoRunning) {
 			fmt.Fprintln(stdout, "No running timer.")
 			return 0, nil
@@ -255,10 +259,10 @@ const noTask = `Error: no task yet. Start one with "timebox start".`
 // named, open its window (stopping the one that runs, if any), and print the
 // switch and the header. A non-zero code means no window opened; err, if set, is
 // for the caller to print, and every other message is already printed.
-func begin(req request, st *store.Store, in io.Reader, stdout, stderr io.Writer, now time.Time) (t store.Task, w store.Window, code int, err error) {
+func begin(req request, st *store.Store, in io.Reader, stdout, stderr io.Writer) (t store.Task, w store.Window, code int, err error) {
 	name, id := req.text, req.taskID
 	if name == "" && id == nil {
-		name, id, err = pick(st, in, stdout, now)
+		name, id, err = pick(st, in, stdout)
 		if errors.Is(err, errCancelled) {
 			fmt.Fprintln(stderr, "Cancelled.")
 			return t, w, 1, nil
@@ -268,7 +272,7 @@ func begin(req request, st *store.Store, in io.Reader, stdout, stderr io.Writer,
 			return t, w, 1, nil
 		}
 	}
-	t, w, sw, err := st.Start(name, id, req.d, now)
+	t, w, sw, err := st.Start(name, id, req.d)
 	if code, ok := reportRefusal(err, id, stderr); ok {
 		return t, w, code, nil
 	}
@@ -288,10 +292,9 @@ var errCancelled = errors.New("cancelled")
 
 // pick lists the recent tasks and reads one line: a listed number or a #id picks
 // that task, a number off the list is refused, any other text is a new task
-// name, and nothing cancels. With no tasks
-// yet it only asks for a name.
-func pick(st *store.Store, in io.Reader, stdout io.Writer, now time.Time) (name string, id *int64, err error) {
-	recent, err := st.Recent(maxPicks, midnight(now))
+// name, and nothing cancels. With no tasks yet it only asks for a name.
+func pick(st *store.Store, in io.Reader, stdout io.Writer) (name string, id *int64, err error) {
+	recent, err := st.Recent(maxPicks, midnight(time.Now()))
 	if err != nil {
 		return "", nil, err
 	}
@@ -313,19 +316,21 @@ func pick(st *store.Store, in io.Reader, stdout io.Writer, now time.Time) (name 
 	if line == "" {
 		return "", nil, errCancelled
 	}
-	if strings.HasPrefix(line, "#") {
-		id, err := parseTaskID(line)
-		if err != nil {
-			return "", nil, err
+	if idArg.MatchString(line) {
+		if strings.HasPrefix(line, "#") {
+			id, err := parseTaskID(line)
+			if err != nil {
+				return "", nil, err
+			}
+			return "", &id, nil
 		}
-		return "", &id, nil
-	}
-	if len(recent) > 0 && strings.Trim(line, "0123456789") == "" {
-		n, err := strconv.Atoi(line)
-		if err != nil || n < 1 || n > len(recent) {
-			return "", nil, fmt.Errorf("no choice %s; pick 1-%d, a task id like #3, or type a name", line, len(recent))
+		if len(recent) > 0 {
+			n, err := strconv.Atoi(line)
+			if err != nil || n < 1 || n > len(recent) {
+				return "", nil, fmt.Errorf("no choice %s; pick 1-%d, a task id like #3, or type a name", line, len(recent))
+			}
+			return "", &recent[n-1].ID, nil
 		}
-		return "", &recent[n-1].ID, nil
 	}
 	return line, nil, nil
 }

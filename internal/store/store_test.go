@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -11,9 +12,9 @@ import (
 	"time"
 )
 
-func open(t *testing.T, path string) *Store {
+func open(t *testing.T, path string, opts ...Option) *Store {
 	t.Helper()
-	s, err := Open(path)
+	s, err := Open(path, opts...)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -21,16 +22,39 @@ func open(t *testing.T, path string) *Store {
 	return s
 }
 
-func tempStore(t *testing.T) *Store { return open(t, filepath.Join(t.TempDir(), "timebox.db")) }
-
 var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+
+// clock is a store clock the tests set, so windows can sit anywhere in time.
+type clock struct{ t time.Time }
+
+// tstore is a Store on a clock.
+type tstore struct {
+	*Store
+	clk *clock
+}
+
+func openAt(t *testing.T, path string, clk *clock) tstore {
+	t.Helper()
+	return tstore{open(t, path, WithClock(func() time.Time { return clk.t })), clk}
+}
+
+// at sets the clock to t and returns the store, for the one call that follows.
+func (s tstore) at(t time.Time) *Store {
+	s.clk.t = t
+	return s.Store
+}
+
+func tempStore(t *testing.T) tstore {
+	return openAt(t, filepath.Join(t.TempDir(), "timebox.db"), &clock{t0})
+}
 
 func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
-	a, b := open(t, path), open(t, path)
+	clk := &clock{}
+	a, b := openAt(t, path, clk), openAt(t, path, clk)
 
 	t0 := time.Now().Truncate(time.Millisecond)
-	task, win, _, err := a.Start("focus", nil, 25*time.Minute, t0)
+	task, win, _, err := a.at(t0).Start("focus", nil, 25*time.Minute)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -43,7 +67,7 @@ func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 		body string
 		at   time.Time
 	}{{"first", t1}, {"second", t2}} {
-		n, err := b.AddNote(in.body, in.at)
+		n, err := b.at(in.at).AddNote(in.body)
 		if err != nil {
 			t.Fatalf("AddNote(%q): %v", in.body, err)
 		}
@@ -52,7 +76,7 @@ func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 		}
 	}
 
-	check := func(s *Store) {
+	check := func(s tstore) {
 		t.Helper()
 		notes, err := s.Notes(task.ID)
 		if err != nil {
@@ -68,7 +92,7 @@ func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 	check(a)
 
 	stopAt := t0.Add(3 * time.Minute)
-	_, stopped, err := a.Stop(stopAt)
+	_, stopped, err := a.at(stopAt).Stop()
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -79,7 +103,7 @@ func TestNotesFromSecondHandleSurviveStopAndReopen(t *testing.T) {
 
 	a.Close()
 	b.Close()
-	c := open(t, path)
+	c := openAt(t, path, clk)
 	got, err := c.Window(win.ID)
 	if err != nil {
 		t.Fatalf("Window: %v", err)
@@ -97,19 +121,19 @@ func TestLifecycleErrors(t *testing.T) {
 	s := tempStore(t)
 	now := time.Now()
 
-	if _, err := s.AddNote("x", now); !errors.Is(err, ErrNoTask) {
+	if _, err := s.at(now).AddNote("x"); !errors.Is(err, ErrNoTask) {
 		t.Errorf("AddNote with no task: err = %v, want ErrNoTask", err)
 	}
-	if _, _, err := s.Stop(now); !errors.Is(err, ErrNoRunning) {
+	if _, _, err := s.at(now).Stop(); !errors.Is(err, ErrNoRunning) {
 		t.Errorf("Stop with nothing open: err = %v, want ErrNoRunning", err)
 	}
 	if _, _, err := s.Current(); !errors.Is(err, ErrNoTask) {
 		t.Errorf("Current on an empty database: err = %v, want ErrNoTask", err)
 	}
-	if _, _, err := s.Extend(time.Minute, now); !errors.Is(err, ErrNoTask) {
+	if _, _, err := s.at(now).Extend(time.Minute); !errors.Is(err, ErrNoTask) {
 		t.Errorf("Extend with no task: err = %v, want ErrNoTask", err)
 	}
-	if _, _, _, err := s.Start("", ptr(1), time.Hour, now); !errors.Is(err, ErrUnknownTask) {
+	if _, _, _, err := s.at(now).Start("", ptr(1), time.Hour); !errors.Is(err, ErrUnknownTask) {
 		t.Errorf("Start of unknown task: err = %v, want ErrUnknownTask", err)
 	}
 	if tasks, _ := s.TasksSince(time.Time{}); len(tasks) != 0 {
@@ -122,16 +146,16 @@ func ptr(n int64) *int64 { return &n }
 func TestRejectsEmptyInput(t *testing.T) {
 	s := tempStore(t)
 	now := time.Now()
-	if _, _, _, err := s.Start("", nil, time.Hour, now); err == nil {
+	if _, _, _, err := s.at(now).Start("", nil, time.Hour); err == nil {
 		t.Error("Start with empty name succeeded")
 	}
 	if tasks, _ := s.TasksSince(time.Time{}); len(tasks) != 0 {
 		t.Errorf("a refused Start left tasks: %+v", tasks)
 	}
-	if _, _, _, err := s.Start("ok", nil, time.Hour, now); err != nil {
+	if _, _, _, err := s.at(now).Start("ok", nil, time.Hour); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if _, err := s.AddNote("", now); err == nil || errors.Is(err, ErrNoTask) {
+	if _, err := s.at(now).AddNote(""); err == nil || errors.Is(err, ErrNoTask) {
 		t.Errorf("AddNote with empty body: err = %v, want a constraint error", err)
 	}
 }
@@ -161,7 +185,7 @@ func TestWindowState(t *testing.T) {
 func TestStartClosesTimeUpWindow(t *testing.T) {
 	s := tempStore(t)
 
-	old, oldWin, _, err := s.Start("old", nil, 25*time.Minute, t0)
+	old, oldWin, _, err := s.at(t0).Start("old", nil, 25*time.Minute)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -171,11 +195,11 @@ func TestStartClosesTimeUpWindow(t *testing.T) {
 	if _, w, _ := s.Current(); w.State(late) != TimeUp {
 		t.Fatalf("state at %v = %v, want TimeUp", late, w.State(late))
 	}
-	if n, err := s.AddNote("late", late); err != nil || n.TaskID != old.ID {
+	if n, err := s.at(late).AddNote("late"); err != nil || n.TaskID != old.ID {
 		t.Fatalf("late note: %+v, %v; want task %d", n, err, old.ID)
 	}
 
-	next, nextWin, switched, err := s.Start("next", nil, time.Hour, late)
+	next, nextWin, switched, err := s.at(late).Start("next", nil, time.Hour)
 	if err != nil {
 		t.Fatalf("Start after time-up: %v", err)
 	}
@@ -192,7 +216,7 @@ func TestStartClosesTimeUpWindow(t *testing.T) {
 	if cur, w, err := s.Current(); err != nil || cur.ID != next.ID || w.ID != nextWin.ID || w.StoppedAt != nil {
 		t.Errorf("Current = %+v %+v, %v; want running window of task %d", cur, w, err, next.ID)
 	}
-	if n, err := s.AddNote("new", late); err != nil || n.TaskID != next.ID {
+	if n, err := s.at(late).AddNote("new"); err != nil || n.TaskID != next.ID {
 		t.Errorf("note after start: %+v, %v; want task %d", n, err, next.ID)
 	}
 	if got, _ := s.Task(old.ID); got.Total != 25*time.Minute {
@@ -206,7 +230,7 @@ func TestConcurrentStartsLeaveOneOpenWindow(t *testing.T) {
 	errs := make(chan error, len(handles))
 	for i, h := range handles {
 		go func() {
-			_, _, _, err := h.Start("race"+string(rune('a'+i)), nil, time.Hour, time.Now())
+			_, _, _, err := h.Start("race"+string(rune('a'+i)), nil, time.Hour)
 			errs <- err
 		}()
 	}
@@ -223,18 +247,77 @@ func TestConcurrentStartsLeaveOneOpenWindow(t *testing.T) {
 	}
 }
 
+// TestSwitchesFollowCommitOrder queues staggered switches behind a held write
+// lock, so they commit in an order unrelated to when each was issued. Each must
+// still start where the one before it stopped.
+func TestSwitchesFollowCommitOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	const n = 8
+	handles := make([]*Store, n)
+	for i := range handles {
+		handles[i] = open(t, path)
+	}
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	ctx := context.Background()
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i, h := range handles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 20 * time.Millisecond)
+			if _, _, _, err := h.Start("t"+string(rune('a'+i)), nil, time.Hour); err != nil {
+				t.Errorf("Start: %v", err)
+			}
+		}()
+	}
+	time.Sleep(time.Duration(n)*20*time.Millisecond + 100*time.Millisecond)
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	if got := rawCount(t, path, `SELECT count(*) FROM windows`); got != n {
+		t.Fatalf("%d windows, want %d", got, n)
+	}
+	if got := rawCount(t, path, `SELECT count(*) FROM windows WHERE stopped_at < started_at`); got != 0 {
+		t.Errorf("%d windows stopped before they started", got)
+	}
+	if got := rawCount(t, path, `SELECT count(*) FROM windows a JOIN windows b ON b.id = a.id + 1
+		WHERE b.started_at < a.started_at OR a.stopped_at <> b.started_at`); got != 0 {
+		t.Errorf("%d switches did not hand over at the moment the next window started", got)
+	}
+	for id := int64(1); id <= n; id++ {
+		if task, err := handles[0].Task(id); err != nil || task.Total < 0 {
+			t.Errorf("task %d = %+v, %v; want a total of at least 0", id, task, err)
+		}
+	}
+}
+
 func TestExtendCurrentWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
-	a, b := open(t, path), open(t, path)
+	clk := &clock{}
+	a, b := openAt(t, path, clk), openAt(t, path, clk)
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
 
-	task, win, _, err := a.Start("focus", nil, 20*time.Minute, t0)
+	task, win, _, err := a.at(t0).Start("focus", nil, 20*time.Minute)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	// Before time-up the extension adds to the existing end (10:20 -> 10:30).
-	gotTask, got, err := b.Extend(10*time.Minute, t0.Add(5*time.Minute))
+	gotTask, got, err := b.at(t0.Add(5 * time.Minute)).Extend(10 * time.Minute)
 	if err != nil {
 		t.Fatalf("Extend before time-up: %v", err)
 	}
@@ -251,7 +334,7 @@ func TestExtendCurrentWindow(t *testing.T) {
 	// After time-up the timed-up window closes at its deadline and the extension
 	// opens a new window counting from now (10:45 -> 10:55), so the idle gap
 	// between 10:30 and 10:45 never sits inside a window.
-	gotTask, got, err = b.Extend(10*time.Minute, t0.Add(45*time.Minute))
+	gotTask, got, err = b.at(t0.Add(45 * time.Minute)).Extend(10 * time.Minute)
 	if err != nil {
 		t.Fatalf("Extend after time-up: %v", err)
 	}
@@ -263,12 +346,12 @@ func TestExtendCurrentWindow(t *testing.T) {
 	}
 
 	// Stopping 5m into the new window counts 30m + 5m, not the idle gap.
-	stopped, _, err := a.Stop(t0.Add(50 * time.Minute))
+	stopped, _, err := a.at(t0.Add(50 * time.Minute)).Stop()
 	if err != nil || stopped.Total != 35*time.Minute {
 		t.Fatalf("Stop = %+v, %v; want total 35m", stopped, err)
 	}
 	// With the window stopped, extending the same task opens a new window.
-	_, again, err := b.Extend(time.Minute, t0.Add(51*time.Minute))
+	_, again, err := b.at(t0.Add(51 * time.Minute)).Extend(time.Minute)
 	if err != nil || again.ID == win.ID || again.TaskID != task.ID || again.Planned != time.Minute {
 		t.Errorf("Extend after stop = %+v, %v; want a new 1m window for task %d", again, err, task.ID)
 	}
@@ -290,13 +373,13 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 		return n
 	}
 
-	a, aw, _, err := s.Start("A", nil, time.Hour, at(0))
+	a, aw, _, err := s.at(at(0)).Start("A", nil, time.Hour)
 	if err != nil {
 		t.Fatalf("Start A: %v", err)
 	}
 
 	// Starting B 12m into A's running window stops A there, in the same call.
-	b, bw, sw, err := s.Start("B", nil, 30*time.Minute, at(12))
+	b, bw, sw, err := s.at(at(12)).Start("B", nil, 30*time.Minute)
 	if err != nil {
 		t.Fatalf("Start B: %v", err)
 	}
@@ -312,7 +395,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	}
 
 	// Resuming A by id stops B and opens a second window on A.
-	got, aw2, sw, err := s.Start("", &a.ID, 10*time.Minute, at(20))
+	got, aw2, sw, err := s.at(at(20)).Start("", &a.ID, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("resume A: %v", err)
 	}
@@ -327,7 +410,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	before := [2][]Window{}
 	before[0], _ = s.Windows(a.ID)
 	before[1], _ = s.Windows(b.ID)
-	_, _, _, err = s.Start("", &a.ID, time.Hour, at(21))
+	_, _, _, err = s.at(at(21)).Start("", &a.ID, time.Hour)
 	var running *RunningError
 	if !errors.Is(err, ErrRunning) || !errors.As(err, &running) || running.Task.ID != a.ID {
 		t.Fatalf("resume running A: err = %v, want ErrRunning naming A", err)
@@ -337,7 +420,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 			t.Errorf("a refused Start changed task %d's windows:\n%+v\nwas\n%+v", id, after, before[i])
 		}
 	}
-	if _, _, _, err := s.Start("", ptr(99), time.Hour, at(21)); !errors.Is(err, ErrUnknownTask) {
+	if _, _, _, err := s.at(at(21)).Start("", ptr(99), time.Hour); !errors.Is(err, ErrUnknownTask) {
 		t.Errorf("resume unknown: err = %v, want ErrUnknownTask", err)
 	}
 	if cur, w, _ := s.Current(); cur.ID != a.ID || w.ID != aw2.ID || w.StoppedAt != nil {
@@ -348,7 +431,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	}
 
 	// Once A's window is time-up, resuming A closes it at its deadline: no switch.
-	back, aw3, sw, err := s.Start("", &a.ID, 5*time.Minute, at(40))
+	back, aw3, sw, err := s.at(at(40)).Start("", &a.ID, 5*time.Minute)
 	if err != nil || sw != nil || aw3.ID == aw2.ID {
 		t.Fatalf("resume A after time-up: %+v %+v %+v, %v; want a new window and no switch", back, aw3, sw, err)
 	}
@@ -360,7 +443,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	}
 
 	// Notes follow the current task, and B kept none.
-	if n, err := s.AddNote("back on A", at(41)); err != nil || n.TaskID != a.ID {
+	if n, err := s.at(at(41)).AddNote("back on A"); err != nil || n.TaskID != a.ID {
 		t.Fatalf("note: %+v, %v; want task A", n, err)
 	}
 	if notes, _ := s.Notes(b.ID); len(notes) != 0 {
@@ -374,11 +457,11 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 func TestWindowsAndLength(t *testing.T) {
 	s := tempStore(t)
 	at := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Minute) }
-	a, _, _, _ := s.Start("A", nil, 25*time.Minute, at(0))
-	s.Start("B", nil, 25*time.Minute, at(10))   // stops A early at 10m
-	s.Start("", &a.ID, 25*time.Minute, at(100)) // closes B at its deadline, 35m
-	s.Stop(at(130))                             // stopped long after A's deadline
-	s.Start("", &a.ID, 20*time.Minute, at(200)) // still running
+	a, _, _, _ := s.at(at(0)).Start("A", nil, 25*time.Minute)
+	s.at(at(10)).Start("B", nil, 25*time.Minute)   // stops A early at 10m
+	s.at(at(100)).Start("", &a.ID, 25*time.Minute) // closes B at its deadline, 35m
+	s.at(at(130)).Stop()                           // stopped long after A's deadline
+	s.at(at(200)).Start("", &a.ID, 20*time.Minute) // still running
 
 	ws, err := s.Windows(a.ID)
 	if err != nil || len(ws) != 3 {
@@ -403,19 +486,19 @@ func TestWindowsAndLength(t *testing.T) {
 func TestRecent(t *testing.T) {
 	s := tempStore(t)
 	day := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.Local) }
-	a, _, _, err := s.Start("A", nil, 25*time.Minute, day(1, 23, 50)) // starts before midnight
+	a, _, _, err := s.at(day(1, 23, 50)).Start("A", nil, 25*time.Minute) // starts before midnight
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _, _, err := s.Start("B", nil, 30*time.Minute, day(2, 9, 0))
+	b, _, _, err := s.at(day(2, 9, 0)).Start("B", nil, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Resuming A stops B after 60m, which counts as its planned 30m.
-	if _, _, _, err := s.Start("", &a.ID, 40*time.Minute, day(2, 10, 0)); err != nil {
+	if _, _, _, err := s.at(day(2, 10, 0)).Start("", &a.ID, 40*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Stop(day(2, 10, 15)); err != nil { // 15m of 40m
+	if _, _, err := s.at(day(2, 10, 15)).Stop(); err != nil { // 15m of 40m
 		t.Fatal(err)
 	}
 
@@ -434,7 +517,7 @@ func TestRecent(t *testing.T) {
 		t.Errorf("Recent(1) = %+v, want only A", one)
 	}
 	// A running window counts in full toward today, like Total.
-	if _, _, _, err := s.Start("C", nil, time.Hour, day(2, 11, 0)); err != nil {
+	if _, _, _, err := s.at(day(2, 11, 0)).Start("C", nil, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.Recent(1, midnight); got[0].Name != "C" || got[0].Today != time.Hour {
@@ -444,25 +527,25 @@ func TestRecent(t *testing.T) {
 
 func TestEarlyStopCountsElapsedTime(t *testing.T) {
 	s := tempStore(t)
-	task, _, _, err := s.Start("early", nil, time.Hour, t0)
+	task, _, _, err := s.at(t0).Start("early", nil, time.Hour)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	if got, _ := s.Task(task.ID); got.Total != time.Hour {
 		t.Errorf("running total = %v, want the full planned 1h", got.Total)
 	}
-	stopped, _, err := s.Stop(t0.Add(10 * time.Minute))
+	stopped, _, err := s.at(t0.Add(10 * time.Minute)).Stop()
 	if err != nil || stopped.Total != 10*time.Minute {
 		t.Errorf("Stop = %+v, %v; want total 10m", stopped, err)
 	}
 	// A second window adds on top of the first.
-	if _, _, err := s.Extend(20*time.Minute, t0.Add(30*time.Minute)); err != nil {
+	if _, _, err := s.at(t0.Add(30 * time.Minute)).Extend(20 * time.Minute); err != nil {
 		t.Fatalf("Extend: %v", err)
 	}
 	if got, _ := s.Task(task.ID); got.Total != 30*time.Minute {
 		t.Errorf("total = %v, want 30m", got.Total)
 	}
-	if got, _, _ := s.Stop(t0.Add(32 * time.Minute)); got.Total != 12*time.Minute {
+	if got, _, _ := s.at(t0.Add(32 * time.Minute)).Stop(); got.Total != 12*time.Minute {
 		t.Errorf("total after second early stop = %v, want 12m", got.Total)
 	}
 }
@@ -484,13 +567,13 @@ func TestTasksSince(t *testing.T) {
 		{"too old", t0.Add(-time.Nanosecond), true},
 		{"active", t0.Add(3 * time.Hour), false},
 	} {
-		task, _, _, err := s.Start(in.name, nil, 25*time.Minute, in.at)
+		task, _, _, err := s.at(in.at).Start(in.name, nil, 25*time.Minute)
 		if err != nil {
 			t.Fatalf("Start(%q): %v", in.name, err)
 		}
 		ids[in.name] = task.ID
 		if in.stop {
-			if _, _, err := s.Stop(in.at.Add(time.Minute)); err != nil {
+			if _, _, err := s.at(in.at.Add(time.Minute)).Stop(); err != nil {
 				t.Fatalf("Stop: %v", err)
 			}
 		}
@@ -511,10 +594,10 @@ func TestTasksSince(t *testing.T) {
 	}
 
 	// A task with an old window and a new one is listed once, with both counted.
-	if _, _, err := s.Stop(t0.Add(3*time.Hour + time.Minute)); err != nil {
+	if _, _, err := s.at(t0.Add(3*time.Hour + time.Minute)).Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if _, _, _, err := s.Start("", ptr(ids["too old"]), 10*time.Minute, t0.Add(5*time.Hour)); err != nil {
+	if _, _, _, err := s.at(t0.Add(5*time.Hour)).Start("", ptr(ids["too old"]), 10*time.Minute); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	got, _ = s.TasksSince(t0)
@@ -696,7 +779,7 @@ func TestOpenMigratesOldDatabases(t *testing.T) {
 			}
 
 			// New rows carry on from the old ids, and a second Open changes nothing.
-			if n, err := s.AddNote("after", t0.Add(3*time.Hour)); err != nil || n.TaskID != 4 || n.ID != 4 {
+			if n, err := s.AddNote("after"); err != nil || n.TaskID != 4 || n.ID != 4 {
 				t.Fatalf("AddNote after migration = %+v, %v; want note 4 on task 4", n, err)
 			}
 			s.Close()
@@ -759,6 +842,79 @@ func TestConcurrentOpenOfOldDatabaseMigratesOnce(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(path + ".pre-v2.bak.tmp*"); len(left) != 0 {
 		t.Errorf("temporary backup files left behind: %v", left)
+	}
+}
+
+// TestBackupKeepsAnExistingBackup checks an old backup is never overwritten and
+// never blocks the new one, which goes under a timestamped name.
+func TestBackupKeepsAnExistingBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	seedV1(t, path, true)
+	if err := os.WriteFile(path+".pre-v2.bak", []byte("an older backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open(t, path).Close()
+
+	if got, _ := os.ReadFile(path + ".pre-v2.bak"); string(got) != "an older backup" {
+		t.Errorf("the existing backup was overwritten: %q", got)
+	}
+	extra, _ := filepath.Glob(path + ".pre-v2.*.bak")
+	if len(extra) != 1 {
+		t.Fatalf("timestamped backups = %v, want 1", extra)
+	}
+	if n := rawCount(t, extra[0], `SELECT count(*) FROM sessions`); n != 3 {
+		t.Errorf("new backup has %d sessions, want this database's 3", n)
+	}
+}
+
+// TestBackupClearsCrashLeftovers checks the temporary files of a backup that was
+// killed midway are removed, and only this database's.
+func TestBackupClearsCrashLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "timebox.db")
+	seedV1(t, path, true)
+	stale := []string{path + ".pre-v2.bak.tmp123", path + ".pre-v2.bak.tmp123-journal"}
+	other := filepath.Join(dir, "other.db.pre-v2.bak.tmp9")
+	for _, name := range append(stale, other) {
+		if err := os.WriteFile(name, []byte("half a backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open(t, path).Close()
+
+	for _, name := range stale {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("%s survived: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("another database's file was removed: %v", err)
+	}
+	if n := rawCount(t, path+".pre-v2.bak", `SELECT count(*) FROM sessions`); n != 3 {
+		t.Errorf("backup has %d sessions, want 3", n)
+	}
+}
+
+// TestMigrationDropsTheIdleGapOfAStoppedExtendedSession checks a version 1
+// session extended after time-up and then stopped early counts what was
+// planned and elapsed, not the idle gap: planned 15m of a window that ran to
+// 35m, stopped at 32m, is 12m.
+func TestMigrationDropsTheIdleGapOfAStoppedExtendedSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	seedV1(t, path, true)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(m int) int64 { return t0.Add(time.Duration(m) * time.Minute).UnixNano() }
+	_, err = raw.Exec(`INSERT INTO sessions(id, name, started_at, ends_at, stopped_at, planned_ns) VALUES (3, 'extended', ?, ?, ?, ?)`,
+		at(300), at(335), at(332), int64(15*time.Minute))
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := open(t, path).Task(3); err != nil || got.Total != 12*time.Minute {
+		t.Errorf("task 3 = %+v, %v; want total 12m", got, err)
 	}
 }
 

@@ -93,7 +93,18 @@ type Note struct {
 	Body      string
 }
 
-type Store struct{ db *sql.DB }
+// Store owns the clock: every write reads it inside its transaction, after the
+// write lock is held, so the times in the database follow commit order.
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+// Option configures Open.
+type Option func(*Store)
+
+// WithClock replaces time.Now as the store's clock.
+func WithClock(now func() time.Time) Option { return func(s *Store) { s.now = now } }
 
 const schemaVersion = 2
 
@@ -139,6 +150,11 @@ DROP TABLE old_notes;
 DROP TABLE old_sessions;
 `
 
+// plannedV1 is a version 1 session's planned time as a window's. A session
+// stopped before its ends_at kept only the part of planned_ns that had elapsed,
+// so extending it after time-up leaves no idle gap in the window's length.
+const plannedV1 = `CASE WHEN stopped_at < ends_at THEN max(0, planned_ns - (ends_at - stopped_at)) ELSE planned_ns END`
+
 const windowCols = `id, task_id, started_at, ends_at, stopped_at, planned_ns`
 
 // windowLen is a window's length: its planned time, or less when it was stopped
@@ -156,7 +172,7 @@ var pathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 // Open opens the database at path, creating or upgrading it to the current
 // schema. _txlock=immediate makes every transaction take the write lock up
 // front, so a read inside one never has to upgrade it and fail with BUSY.
-func Open(path string) (*Store, error) {
+func Open(path string, opts ...Option) (*Store, error) {
 	dsn := "file:" + pathEscaper.Replace(path) +
 		"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
@@ -167,7 +183,11 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db, now: time.Now}
+	for _, o := range opts {
+		o(s)
+	}
+	return s, nil
 }
 
 // runner is the part of *sql.DB and *sql.Tx the queries below share.
@@ -178,17 +198,12 @@ type runner interface {
 
 // migrate brings the database to schemaVersion in one transaction. The version
 // is checked again inside it, so of two processes opening the same old database
-// one migrates and the other finds nothing to do.
+// one migrates and the other finds nothing to do. The transaction holds the
+// write lock from its start, so the backup of an old database is made under it
+// and holds exactly the data the upgrade starts from.
 func migrate(db *sql.DB, path string) error {
 	if v, err := userVersion(db); err != nil || v >= schemaVersion {
 		return err
-	}
-	if old, err := hasTable(db, "sessions"); err != nil {
-		return err
-	} else if old {
-		if err := backup(db, path+".pre-v2.bak"); err != nil {
-			return fmt.Errorf("back up before upgrade: %w", err)
-		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -205,13 +220,16 @@ func migrate(db *sql.DB, path string) error {
 	if !old {
 		_, err = tx.Exec(schema)
 	} else {
+		if err := backup(db, path); err != nil {
+			return fmt.Errorf("back up before upgrade: %w", err)
+		}
 		var planned int
 		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'planned_ns'`).Scan(&planned); err != nil {
 			return err
 		}
 		expr := "ends_at - started_at"
 		if planned > 0 {
-			expr = "planned_ns"
+			expr = plannedV1
 		}
 		_, err = tx.Exec(fmt.Sprintf(upgradeV1, expr))
 	}
@@ -234,15 +252,27 @@ func hasTable(q runner, name string) (has bool, err error) {
 	return has, err
 }
 
-// backup writes a full copy of the database to dst unless dst exists. The copy
-// is made under a temporary name and linked into place, so a crash never leaves
-// a half-written backup behind and two openers cannot both write it. An upgrade
-// starts only after dst exists, so the backup always holds the old data.
-func backup(db *sql.DB, dst string) error {
-	if _, err := os.Stat(dst); err == nil {
-		return nil
+// backup writes a full copy of the database next to it as <path>.pre-v2.bak, or
+// as <path>.pre-v2.<unix-seconds>.bak when that name is taken, so it never skips
+// or overwrites one. The copy is made under a temporary name and linked into
+// place, so a crash never leaves a half-written backup behind. Temporary files
+// that an earlier crash left are removed first, which is safe because the caller
+// holds the write lock that every migration needs.
+func backup(db *sql.DB, path string) error {
+	tmpPrefix := filepath.Base(path) + ".pre-v2.bak.tmp"
+	dir := filepath.Dir(path)
+	left, err := os.ReadDir(dir)
+	if err != nil {
+		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp*")
+	for _, e := range left {
+		if strings.HasPrefix(e.Name(), tmpPrefix) {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	f, err := os.CreateTemp(dir, tmpPrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -251,22 +281,25 @@ func backup(db *sql.DB, dst string) error {
 	if _, err := db.Exec(`VACUUM INTO '` + strings.ReplaceAll(f.Name(), "'", "''") + `'`); err != nil {
 		return err
 	}
-	if err := os.Link(f.Name(), dst); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
+	dst := path + ".pre-v2.bak"
+	if _, err := os.Lstat(dst); err == nil {
+		dst = fmt.Sprintf("%s.pre-v2.%d.bak", path, time.Now().Unix())
 	}
-	return nil
+	return os.Link(f.Name(), dst)
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// update runs fn in one transaction, committed when fn succeeds.
-func (s *Store) update(fn func(tx *sql.Tx) error) error {
+// update runs fn in one transaction, committed when fn succeeds. The
+// transaction holds the write lock from Begin, so the now it hands fn is read
+// after every earlier commit and no window ends before it starts.
+func (s *Store) update(fn func(tx *sql.Tx, now time.Time) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(tx); err != nil {
+	if err := fn(tx, s.now()); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -279,14 +312,14 @@ type Switched struct {
 	Window Window
 }
 
-// Start opens a window of d at now on the task with taskID, or on a new task
+// Start opens a window of d on the task with taskID, or on a new task
 // named name when taskID is nil. A time-up window is closed at its own deadline
-// first. A window still running on another task is stopped at now and returned as
+// first. A window still running on another task is stopped as
 // switched, all in the one transaction, so switching leaves one window open
 // whichever way it fails. Resuming the task whose window is running is refused
 // with a *RunningError and changes nothing.
-func (s *Store) Start(name string, taskID *int64, d time.Duration, now time.Time) (t Task, w Window, switched *Switched, err error) {
-	err = s.update(func(tx *sql.Tx) error {
+func (s *Store) Start(name string, taskID *int64, d time.Duration) (t Task, w Window, switched *Switched, err error) {
+	err = s.update(func(tx *sql.Tx, now time.Time) error {
 		if taskID != nil {
 			if _, err := task(tx, *taskID); err != nil {
 				return err
@@ -328,10 +361,10 @@ func (s *Store) Start(name string, taskID *int64, d time.Duration, now time.Time
 }
 
 // Extend adds d of time to the current task. If its window is running, the
-// window's deadline moves d later. Otherwise a new window opens for the task at
-// now, after closing a time-up window at its own deadline.
-func (s *Store) Extend(d time.Duration, now time.Time) (t Task, w Window, err error) {
-	err = s.update(func(tx *sql.Tx) error {
+// window's deadline moves d later. Otherwise a new window opens for the task,
+// after closing a time-up window at its own deadline.
+func (s *Store) Extend(d time.Duration) (t Task, w Window, err error) {
+	err = s.update(func(tx *sql.Tx, now time.Time) error {
 		cur, err := currentWindow(tx)
 		if err != nil {
 			return err
@@ -352,10 +385,10 @@ func (s *Store) Extend(d time.Duration, now time.Time) (t Task, w Window, err er
 	return t, w, err
 }
 
-// Stop ends the open window at now. A time-up window that was never closed
+// Stop ends the open window. A time-up window that was never closed
 // counts as open.
-func (s *Store) Stop(now time.Time) (t Task, w Window, err error) {
-	err = s.update(func(tx *sql.Tx) error {
+func (s *Store) Stop() (t Task, w Window, err error) {
+	err = s.update(func(tx *sql.Tx, now time.Time) error {
 		var err error
 		w, err = scanWindow(tx.QueryRow(
 			`UPDATE windows SET stopped_at = ? WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
@@ -492,21 +525,23 @@ func (s *Store) Recent(n int, since time.Time) ([]Task, error) {
 // AddNote attaches the note to the current task, whatever state its window is
 // in, so a note about a block that just ended still lands there. It is a single
 // INSERT ... SELECT, so finding the task and writing the note are atomic.
-func (s *Store) AddNote(body string, now time.Time) (Note, error) {
-	var n Note
-	var created int64
-	err := s.db.QueryRow(
-		`INSERT INTO notes(task_id, created_at, body)
-		 SELECT task_id, ?, ? FROM windows ORDER BY id DESC LIMIT 1
-		 RETURNING id, task_id, created_at, body`,
-		now.UnixNano(), body).Scan(&n.ID, &n.TaskID, &created, &n.Body)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Note{}, ErrNoTask
-	}
+func (s *Store) AddNote(body string) (n Note, err error) {
+	err = s.update(func(tx *sql.Tx, now time.Time) error {
+		var created int64
+		err := tx.QueryRow(
+			`INSERT INTO notes(task_id, created_at, body)
+			 SELECT task_id, ?, ? FROM windows ORDER BY id DESC LIMIT 1
+			 RETURNING id, task_id, created_at, body`,
+			now.UnixNano(), body).Scan(&n.ID, &n.TaskID, &created, &n.Body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoTask
+		}
+		n.CreatedAt = time.Unix(0, created).In(time.Local)
+		return err
+	})
 	if err != nil {
 		return Note{}, err
 	}
-	n.CreatedAt = time.Unix(0, created).In(time.Local)
 	return n, nil
 }
 

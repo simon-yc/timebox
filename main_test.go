@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -491,7 +492,7 @@ func TestRunHelpAfterCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, _, _, err := st.Start("focus", nil, 20*time.Minute, time.Now()); err != nil {
+	if _, _, _, err := st.Start("focus", nil, 20*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"note", "--help"}, {"stop", "-h"}, {"start", "25m", "--help"}, {"start", "25m", "1", "-h"}, {"extend", "5m", "-h"}, {"tasks", "-h"}, {"show", "1", "-h"}} {
@@ -552,7 +553,7 @@ func TestRunWithoutRunningWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, _, _, err := st.Start("focus", nil, 20*time.Minute, time.Now()); err != nil {
+	if _, _, _, err := st.Start("focus", nil, 20*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if code, out, _ := runCLI("stop"); code != 0 || out != "Stopped \"focus\". Kept 0 note(s).\n" {
@@ -576,25 +577,21 @@ func TestRunWithoutRunningWindow(t *testing.T) {
 func TestRunAfterSwitching(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
 	t.Setenv("TIMEBOX_GO_DB", path)
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := openAt(t, path)
 
 	now := time.Now()
 	at := func(d time.Duration) time.Time { return now.Add(d) }
-	a, _, _, err := st.Start("task A", nil, 10*time.Minute, at(-3*time.Hour))
+	a, _, _, err := st.at(at(-3*time.Hour)).Start("task A", nil, 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := st.Start("task B", nil, 10*time.Minute, at(-2*time.Hour)); err != nil {
+	if _, _, _, err := st.at(at(-2*time.Hour)).Start("task B", nil, 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if _, w, _, err := st.Start("", &a.ID, 15*time.Minute, at(-time.Hour)); err != nil || w.TaskID != a.ID {
+	if _, w, _, err := st.at(at(-time.Hour)).Start("", &a.ID, 15*time.Minute); err != nil || w.TaskID != a.ID {
 		t.Fatalf("resume A: %+v, %v", w, err)
 	}
-	if _, err := st.AddNote("on A", at(-50*time.Minute)); err != nil {
+	if _, err := st.at(at(-50 * time.Minute)).AddNote("on A"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -615,25 +612,43 @@ func TestRunAfterSwitching(t *testing.T) {
 	}
 }
 
-func openTemp(t *testing.T) *store.Store {
+// testStore is a store on a clock the test sets, so windows can sit anywhere in
+// time. It starts at the real time.
+type testStore struct {
+	*store.Store
+	now time.Time
+}
+
+func openAt(t *testing.T, path string) *testStore {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "timebox.db"))
+	ts := &testStore{now: time.Now()}
+	st, err := store.Open(path, store.WithClock(func() time.Time { return ts.now }))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return st
+	ts.Store = st
+	return ts
 }
 
+// at sets the clock to t and returns the store, for the one call that follows.
+func (s *testStore) at(t time.Time) *store.Store {
+	s.now = t
+	return s.Store
+}
+
+func openTemp(t *testing.T) *testStore { return openAt(t, filepath.Join(t.TempDir(), "timebox.db")) }
+
 // beginCLI runs start up to its countdown, which the tests cannot wait out.
-func beginCLI(t *testing.T, st *store.Store, now time.Time, input string, args ...string) (code int, stdout, stderr string) {
+func beginCLI(t *testing.T, st *testStore, now time.Time, input string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	d, name, id, err := parseStart(args)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out, errb bytes.Buffer
-	_, _, code, err = begin(request{d: d, text: name, taskID: id}, st, strings.NewReader(input), &out, &errb, now)
+	st.now = now
+	_, _, code, err = begin(request{d: d, text: name, taskID: id}, st.Store, strings.NewReader(input), &out, &errb)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
@@ -702,7 +717,7 @@ func TestStartSwitchesAndResumesFromCLI(t *testing.T) {
 	}
 }
 
-func mustWindows(t *testing.T, st *store.Store, id int64) []store.Window {
+func mustWindows(t *testing.T, st *testStore, id int64) []store.Window {
 	t.Helper()
 	ws, err := st.Windows(id)
 	if err != nil {
@@ -715,25 +730,25 @@ func TestStartPicker(t *testing.T) {
 	at := func(m int) time.Time {
 		return time.Date(2026, 12, 2, 9, 0, 0, 0, time.Local).Add(time.Duration(m) * time.Minute)
 	}
-	seed := func(t *testing.T) *store.Store {
+	seed := func(t *testing.T) *testStore {
 		st := openTemp(t)
 		for i, c := range []struct {
 			name string
 			d    time.Duration
 		}{{"plan the week", time.Hour}, {"review PR", 25 * time.Minute}, {"write the report", 70 * time.Minute}} {
-			if _, _, _, err := st.Start(c.name, nil, c.d, at(i*100)); err != nil {
+			if _, _, _, err := st.at(at(i*100)).Start(c.name, nil, c.d); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := st.Stop(at(i*100 + int(c.d/time.Minute))); err != nil {
+			if _, _, err := st.at(at(i*100 + int(c.d/time.Minute))).Stop(); err != nil {
 				t.Fatal(err)
 			}
 		}
 		// Resuming #1 makes it the most recent.
 		one := int64(1)
-		if _, _, _, err := st.Start("", &one, 5*time.Minute, at(400)); err != nil {
+		if _, _, _, err := st.at(at(400)).Start("", &one, 5*time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.Stop(at(405)); err != nil {
+		if _, _, err := st.at(at(405)).Stop(); err != nil {
 			t.Fatal(err)
 		}
 		return st
@@ -753,6 +768,8 @@ func TestStartPicker(t *testing.T) {
 		{"text creates a task", "  fix   the\tbug \n", "#4 fix the bug"},
 		{"an id with a hash resumes that task", "#2\n", "#2 review PR"},
 		{"no newline at the end of input", "3", "#2 review PR"},
+		{"a name may start with a hash", "#1 review\n", "#4 #1 review"},
+		{"a hash word that is not an id is a name", "#abc\n", "#4 #abc"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := seed(t)
@@ -789,7 +806,7 @@ func TestStartPicker(t *testing.T) {
 	t.Run("only nine tasks are listed", func(t *testing.T) {
 		st := openTemp(t)
 		for i := range 12 {
-			if _, _, _, err := st.Start(fmt.Sprintf("task %d", i+1), nil, time.Minute, at(i)); err != nil {
+			if _, _, _, err := st.at(at(i)).Start(fmt.Sprintf("task %d", i+1), nil, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -823,6 +840,83 @@ func TestStartPicker(t *testing.T) {
 			t.Fatalf("the usage error opened the database: %v", err)
 		}
 	})
+}
+
+// slowReader hands out its text only after the clock has moved on, as a person
+// does who sits at the picker before typing.
+type slowReader struct {
+	r    io.Reader
+	wait func()
+}
+
+func (s *slowReader) Read(p []byte) (int, error) {
+	s.wait()
+	return s.r.Read(p)
+}
+
+// TestPickerTimesFromTheWrite checks that start stamps its window when it writes,
+// not when the command began, so the time spent at the picker is not lost.
+func TestPickerTimesFromTheWrite(t *testing.T) {
+	t0 := time.Date(2026, 12, 2, 9, 0, 0, 0, time.Local)
+	// pickAfter runs a 4s start whose picker waits for a person for wait.
+	pickAfter := func(st *testStore, wait time.Duration, input string) (store.Window, string) {
+		t.Helper()
+		var out, errb bytes.Buffer
+		in := &slowReader{strings.NewReader(input), func() { st.now = st.now.Add(wait) }}
+		_, w, code, err := begin(request{d: 4 * time.Second}, st.Store, in, &out, &errb)
+		if code != 0 || err != nil || errb.Len() != 0 {
+			t.Fatalf("begin: code=%d err=%v stderr=%q", code, err, errb.String())
+		}
+		return w, out.String()
+	}
+
+	t.Run("the window starts after the wait and the running task keeps its time", func(t *testing.T) {
+		st := openTemp(t)
+		st.at(t0).Start("A", nil, time.Hour)
+		st.at(t0.Add(time.Minute)).Start("B", nil, time.Hour)
+		w, out := pickAfter(st, 3*time.Second, "2\n") // the list is B, A
+		if want := t0.Add(time.Minute + 3*time.Second); !w.StartedAt.Equal(want) || !w.EndsAt.Equal(want.Add(4*time.Second)) {
+			t.Errorf("window = %v to %v, want %v to %v", w.StartedAt, w.EndsAt, want, want.Add(4*time.Second))
+		}
+		if !strings.Contains(out, "Stopped #2 \"B\" after 3s (total 3s).\n") || !strings.Contains(out, "Task: #1 A\n") {
+			t.Errorf("out = %q, want B stopped after 3s and A started", out)
+		}
+	})
+
+	t.Run("a window that ran out during the wait is resumed, not refused", func(t *testing.T) {
+		st := openTemp(t)
+		st.at(t0).Start("A", nil, 4*time.Second)
+		st.now = t0.Add(time.Second)
+		w, out := pickAfter(st, 3*time.Second, "1\n")
+		if want := t0.Add(4 * time.Second); w.TaskID != 1 || !w.StartedAt.Equal(want) {
+			t.Errorf("window = task %d from %v, want task 1 from %v", w.TaskID, w.StartedAt, want)
+		}
+		if strings.Contains(out, "Stopped") {
+			t.Errorf("a time-up window was reported as stopped: %q", out)
+		}
+		if first := mustWindows(t, st, 1)[0]; first.StoppedAt == nil || !first.StoppedAt.Equal(t0.Add(4*time.Second)) {
+			t.Errorf("first window = %+v, want closed at its deadline", first)
+		}
+	})
+}
+
+func TestIsTerminal(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	for name, f := range map[string]*os.File{"/dev/null": null, "a pipe": r} {
+		if isTerminal(f) {
+			t.Errorf("isTerminal(%s) = true", name)
+		}
+	}
 }
 
 func TestRenderTasks(t *testing.T) {
@@ -897,28 +991,24 @@ func TestRenderShow(t *testing.T) {
 func TestRunTasksAndShow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
 	t.Setenv("TIMEBOX_GO_DB", path)
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := openAt(t, path)
 	now := time.Now()
 	old := now.Add(-30 * time.Hour)
 	for _, c := range []struct {
 		name string
 		at   time.Time
 	}{{"plan the week", old}, {"review PR", old.Add(time.Hour)}} {
-		if _, _, _, err := st.Start(c.name, nil, 25*time.Minute, c.at); err != nil {
+		if _, _, _, err := st.at(c.at).Start(c.name, nil, 25*time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.Stop(c.at.Add(10 * time.Minute)); err != nil {
+		if _, _, err := st.at(c.at.Add(10 * time.Minute)).Stop(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, _, err := st.Start("write the report", nil, 20*time.Minute, now); err != nil {
+	if _, _, _, err := st.at(now).Start("write the report", nil, 20*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AddNote("first\nsecond", now); err != nil {
+	if _, err := st.at(now).AddNote("first\nsecond"); err != nil {
 		t.Fatal(err)
 	}
 

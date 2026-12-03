@@ -157,6 +157,8 @@ RC=0; "$TB" extend 5m 4 >/dev/null 2>&1 || RC=$?
 "$TB" start 3h "too long" >/dev/null 2>&1 && fail "3h start accepted"
 RC=0; echo "a name" | "$TB" start 5m >/dev/null 2>&1 || RC=$?
 [ "$RC" = 2 ] || fail "bare start without a terminal exited $RC, want 2"
+RC=0; "$TB" start 5m </dev/null >/dev/null 2>&1 || RC=$?
+[ "$RC" = 2 ] || fail "bare start on /dev/null exited $RC, want 2"
 [ "$(sqlite3 "$TIMEBOX_GO_DB" "SELECT count(*) FROM tasks;")" = 5 ] || fail "a refused command created a task"
 [ "$(sqlite3 "$TIMEBOX_GO_DB" "SELECT count(*) FROM windows WHERE task_id = 4;")" = 2 ] || fail "Alpha does not have 2 windows"
 run "$TB" stop
