@@ -285,8 +285,8 @@ func formatRemaining(d time.Duration) string {
 func renderStatus(s store.Session, notes []store.Note, now time.Time) string {
 	const full = "2006-01-02 15:04:05"
 	var b strings.Builder
-	fmt.Fprintf(&b, "Session: %s\nStarted: %s\nEnds: %s\n",
-		s.Name, s.StartedAt.Local().Format(full), s.EndsAt.Local().Format(full))
+	fmt.Fprintf(&b, "Session: %s\nStarted: %s\nEnds: %s\nPlanned: %s\n",
+		s.Name, s.StartedAt.Local().Format(full), s.EndsAt.Local().Format(full), formatPlanned(s.Planned))
 	const carryOn = `(notes still go to this session until the next "timebox start")`
 	switch s.State(now) {
 	case store.Running:
@@ -345,7 +345,7 @@ func renderLog(sessions []store.Session, notes map[int64][]store.Note, window st
 		case store.Stopped:
 			span += s.StoppedAt.Local().Format("15:04")
 		}
-		fmt.Fprintf(&b, "  %-11s  %s  (%s%s planned)\n", span, s.Name, state, formatPlanned(s.EndsAt.Sub(s.StartedAt)))
+		fmt.Fprintf(&b, "  %-11s  %s  (%s%s planned)\n", span, s.Name, state, formatPlanned(s.Planned))
 		ns := notes[s.ID]
 		if len(ns) == 0 {
 			b.WriteString("    (no notes)\n")

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -350,7 +351,10 @@ func TestExtend(t *testing.T) {
 	if want := t0.Add(30 * time.Minute); got.ID != sess.ID || !got.EndsAt.Equal(want) {
 		t.Errorf("before time-up: id=%d EndsAt=%v, want id=%d %v", got.ID, got.EndsAt, sess.ID, want)
 	}
-	if latest, err := a.Latest(); err != nil || !latest.EndsAt.Equal(got.EndsAt) {
+	if want := 30 * time.Minute; got.Planned != want {
+		t.Errorf("before time-up: Planned = %v, want %v", got.Planned, want)
+	}
+	if latest, err := a.Latest(); err != nil || !latest.EndsAt.Equal(got.EndsAt) || latest.Planned != got.Planned {
 		t.Errorf("Latest after extend = %+v, %v; want EndsAt %v", latest, err, got.EndsAt)
 	}
 
@@ -362,11 +366,125 @@ func TestExtend(t *testing.T) {
 	if want := t0.Add(55 * time.Minute); !got.EndsAt.Equal(want) {
 		t.Errorf("after time-up: EndsAt = %v, want %v", got.EndsAt, want)
 	}
+	if want := 40 * time.Minute; got.Planned != want {
+		t.Errorf("after time-up: Planned = %v, want %v", got.Planned, want)
+	}
 
 	if _, err := a.Stop(t0.Add(50 * time.Minute)); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if _, err := b.Extend(time.Minute, t0.Add(51*time.Minute)); !errors.Is(err, ErrNoActive) {
 		t.Errorf("Extend after stop: err = %v, want ErrNoActive", err)
+	}
+}
+
+func TestPlannedIsSumOfWindows(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "timebox.db"))
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
+
+	sess, err := s.Start("focus", 20*time.Minute, t0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if sess.Planned != 20*time.Minute {
+		t.Errorf("Start: Planned = %v, want 20m", sess.Planned)
+	}
+
+	// Time is up at 10:20; extending 10m at 10:25 ends at 10:35, but only 30m was planned.
+	late := t0.Add(25 * time.Minute)
+	got, err := s.Extend(10*time.Minute, late)
+	if err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	if want := late.Add(10 * time.Minute); !got.EndsAt.Equal(want) {
+		t.Errorf("EndsAt = %v, want %v", got.EndsAt, want)
+	}
+	if want := 30 * time.Minute; got.Planned != want {
+		t.Errorf("Planned = %v, want %v (not ends-started = %v)", got.Planned, want, got.EndsAt.Sub(got.StartedAt))
+	}
+	if latest, err := s.Latest(); err != nil || latest.Planned != 30*time.Minute {
+		t.Errorf("Latest = %+v, %v; want Planned 30m", latest, err)
+	}
+}
+
+// oldSchema is the sessions table before planned_ns existed.
+const oldSchema = `
+CREATE TABLE sessions (
+	id         INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL CHECK(name <> ''),
+	started_at INTEGER NOT NULL,
+	ends_at    INTEGER NOT NULL,
+	stopped_at INTEGER NULL
+);
+CREATE UNIQUE INDEX one_active_session
+	ON sessions((stopped_at IS NULL)) WHERE stopped_at IS NULL;
+CREATE TABLE notes (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id INTEGER NOT NULL REFERENCES sessions(id),
+	created_at INTEGER NOT NULL,
+	body       TEXT NOT NULL CHECK(body <> '')
+);
+CREATE INDEX notes_by_session ON notes(session_id, id);
+`
+
+func TestOpenMigratesOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
+	ends := t0.Add(35 * time.Minute)
+	noteAt := t0.Add(time.Minute)
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{oldSchema, nil},
+		{`INSERT INTO sessions(name, started_at, ends_at) VALUES (?, ?, ?)`, []any{"legacy", t0.UnixNano(), ends.UnixNano()}},
+		{`INSERT INTO notes(session_id, created_at, body) VALUES (1, ?, 'kept')`, []any{noteAt.UnixNano()}},
+	} {
+		if _, err := raw.Exec(q.sql, q.args...); err != nil {
+			t.Fatalf("seed old database: %v", err)
+		}
+	}
+	raw.Close()
+
+	// Opening twice proves the migration is idempotent and does not re-backfill.
+	for i := range 2 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open #%d: %v", i+1, err)
+		}
+		got, err := s.Session(1)
+		if err != nil {
+			t.Fatalf("Session #%d: %v", i+1, err)
+		}
+		// The first open backfills ends-started; the second must keep what Extend added.
+		want := 35 * time.Minute
+		if i == 1 {
+			want = 40 * time.Minute
+		}
+		if got.Planned != want {
+			t.Errorf("open #%d: Planned = %v, want %v", i+1, got.Planned, want)
+		}
+		if got.Name != "legacy" || !got.StartedAt.Equal(t0) || got.StoppedAt != nil || (i == 0 && !got.EndsAt.Equal(ends)) {
+			t.Errorf("open #%d: session changed: %+v", i+1, got)
+		}
+		notes, err := s.Notes(1)
+		if err != nil || len(notes) != 1 || notes[0].Body != "kept" || !notes[0].CreatedAt.Equal(noteAt) {
+			t.Errorf("open #%d: notes = %+v, %v; want [kept]", i+1, notes, err)
+		}
+		if i == 0 {
+			// The migrated database keeps working, and new rows sum their windows.
+			if _, err := s.Extend(5*time.Minute, t0.Add(time.Hour)); err != nil {
+				t.Fatalf("Extend on migrated session: %v", err)
+			}
+			if got, _ := s.Session(1); got.Planned != 40*time.Minute {
+				t.Errorf("after extend: Planned = %v, want 40m", got.Planned)
+			}
+		}
+		s.Close()
 	}
 }

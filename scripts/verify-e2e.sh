@@ -76,6 +76,7 @@ tr '\r' '\n' <"$WORK/timer3.log" | grep -q 'Time is up' && fail "original timer 
 STATUS=$("$TB" status)
 echo "\$ timebox status"; echo "$STATUS"; echo
 echo "$STATUS" | grep -Eq 'Remaining: 1[4-5]m ' || fail "status remaining not over 14m after extend"
+echo "$STATUS" | grep -qx 'Planned: 15m' || fail "status does not show Planned: 15m"
 LOG=$("$TB" log)
 echo "\$ timebox log"; echo "$LOG"; echo
 echo "$LOG" | grep -q 'Extend me  (active, 15m planned)' || fail "log does not show 15m planned"

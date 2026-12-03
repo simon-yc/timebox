@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -22,6 +23,10 @@ type Session struct {
 	StartedAt time.Time
 	EndsAt    time.Time
 	StoppedAt *time.Time
+	// Planned is the sum of the session's timed windows: the start duration plus
+	// each extension. It differs from EndsAt-StartedAt once a window is extended
+	// after time-up, because the idle gap is not planned time.
+	Planned time.Duration
 }
 
 // State is derived from the stored columns: a session is stopped once
@@ -60,7 +65,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	name       TEXT NOT NULL CHECK(name <> ''),
 	started_at INTEGER NOT NULL,
 	ends_at    INTEGER NOT NULL,
-	stopped_at INTEGER NULL
+	stopped_at INTEGER NULL,
+	planned_ns INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_session
 	ON sessions((stopped_at IS NULL)) WHERE stopped_at IS NULL;
@@ -73,7 +79,7 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE INDEX IF NOT EXISTS notes_by_session ON notes(session_id, id);
 `
 
-const sessionCols = `id, name, started_at, ends_at, stopped_at`
+const sessionCols = `id, name, started_at, ends_at, stopped_at, planned_ns`
 
 const sqliteConstraintUnique = 2067
 
@@ -90,7 +96,63 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	if err := addPlannedColumn(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// addPlannedColumn upgrades a sessions table created before planned_ns existed.
+// Old rows are backfilled with ends_at - started_at, the best that was recorded.
+// The check, the ALTER and the backfill run in one IMMEDIATE transaction, so two
+// processes opening the same old database cannot both try to add the column.
+func addPlannedColumn(db *sql.DB) (err error) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			conn.ExecContext(ctx, `ROLLBACK`)
+		}
+	}()
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	has := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		has = has || name == "planned_ns"
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !has {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN planned_ns INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET planned_ns = ends_at - started_at`); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -110,8 +172,8 @@ func (s *Store) Start(name string, d time.Duration, now time.Time) (Session, err
 		return Session{}, err
 	}
 	sess, err := scanSession(tx.QueryRow(
-		`INSERT INTO sessions(name, started_at, ends_at) VALUES (?, ?, ?) RETURNING `+sessionCols,
-		name, now.UnixNano(), now.Add(d).UnixNano()))
+		`INSERT INTO sessions(name, started_at, ends_at, planned_ns) VALUES (?, ?, ?, ?) RETURNING `+sessionCols,
+		name, now.UnixNano(), now.Add(d).UnixNano(), int64(d)))
 	if isUniqueViolation(err) {
 		return Session{}, ErrActiveSession
 	}
@@ -209,12 +271,13 @@ func (s *Store) Stop(now time.Time) (Session, error) {
 }
 
 // Extend moves the deadline of the not-stopped session d later. Before time-up it
-// adds to the existing end; after time-up it counts from now. One UPDATE keeps
-// that atomic against a concurrent stop or extend.
+// adds to the existing end; after time-up it counts from now. Either way d is
+// added to Planned. One UPDATE keeps that atomic against a concurrent stop or
+// extend.
 func (s *Store) Extend(d time.Duration, now time.Time) (Session, error) {
 	sess, err := scanSession(s.db.QueryRow(
-		`UPDATE sessions SET ends_at = max(ends_at, ?) + ? WHERE stopped_at IS NULL RETURNING `+sessionCols,
-		now.UnixNano(), int64(d)))
+		`UPDATE sessions SET ends_at = max(ends_at, ?) + ?, planned_ns = planned_ns + ? WHERE stopped_at IS NULL RETURNING `+sessionCols,
+		now.UnixNano(), int64(d), int64(d)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNoActive
 	}
@@ -235,11 +298,12 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanSession(row scanner) (Session, error) {
 	var sess Session
-	var started, ends int64
+	var started, ends, planned int64
 	var stopped sql.NullInt64
-	if err := row.Scan(&sess.ID, &sess.Name, &started, &ends, &stopped); err != nil {
+	if err := row.Scan(&sess.ID, &sess.Name, &started, &ends, &stopped, &planned); err != nil {
 		return Session{}, err
 	}
+	sess.Planned = time.Duration(planned)
 	sess.StartedAt = time.Unix(0, started).In(time.Local)
 	sess.EndsAt = time.Unix(0, ends).In(time.Local)
 	if stopped.Valid {

@@ -68,12 +68,12 @@ func TestFormatting(t *testing.T) {
 
 func TestRenderStatus(t *testing.T) {
 	start := time.Date(2026, 1, 2, 9, 0, 0, 0, time.Local)
-	s := store.Session{ID: 1, Name: "deep work", StartedAt: start, EndsAt: start.Add(25 * time.Minute)}
+	s := store.Session{ID: 1, Name: "deep work", StartedAt: start, EndsAt: start.Add(25 * time.Minute), Planned: 20 * time.Minute}
 	notes := []store.Note{
 		{Body: "first", CreatedAt: start.Add(time.Minute)},
 		{Body: "second", CreatedAt: start.Add(2*time.Minute + 3*time.Second)},
 	}
-	head := "Session: deep work\nStarted: 2026-01-02 09:00:00\nEnds: 2026-01-02 09:25:00\n"
+	head := "Session: deep work\nStarted: 2026-01-02 09:00:00\nEnds: 2026-01-02 09:25:00\nPlanned: 20m\n"
 	tail := "Notes (2):\n  [09:01:00] first\n  [09:02:03] second\n"
 	const carryOn = `(notes still go to this session until the next "timebox start").` + "\n"
 
@@ -145,10 +145,10 @@ func TestRenderLog(t *testing.T) {
 	stopped := at(time.November, 30, 17, 36, 0)
 	now := at(time.December, 1, 17, 50, 0)
 	sessions := []store.Session{
-		{ID: 4, Name: "running thing", StartedAt: at(time.December, 1, 17, 45, 0), EndsAt: at(time.December, 1, 18, 10, 0)},
-		{ID: 3, Name: "second thing", StartedAt: at(time.December, 1, 17, 15, 0), EndsAt: at(time.December, 1, 17, 40, 0)},
-		{ID: 2, Name: "write the design doc", StartedAt: at(time.November, 30, 17, 11, 0), EndsAt: at(time.November, 30, 17, 36, 0), StoppedAt: &stopped},
-		{ID: 1, Name: "plan the week", StartedAt: at(time.November, 30, 9, 0, 0), EndsAt: at(time.November, 30, 10, 30, 0), StoppedAt: &stopped},
+		{ID: 4, Name: "running thing", StartedAt: at(time.December, 1, 17, 45, 0), EndsAt: at(time.December, 1, 18, 10, 0), Planned: 25 * time.Minute},
+		{ID: 3, Name: "second thing", StartedAt: at(time.December, 1, 17, 15, 0), EndsAt: at(time.December, 1, 17, 40, 0), Planned: 20 * time.Minute},
+		{ID: 2, Name: "write the design doc", StartedAt: at(time.November, 30, 17, 11, 0), EndsAt: at(time.November, 30, 17, 36, 0), StoppedAt: &stopped, Planned: 25 * time.Minute},
+		{ID: 1, Name: "plan the week", StartedAt: at(time.November, 30, 9, 0, 0), EndsAt: at(time.November, 30, 10, 30, 0), StoppedAt: &stopped, Planned: 90 * time.Minute},
 	}
 	notes := map[int64][]store.Note{
 		2: {
@@ -159,7 +159,7 @@ func TestRenderLog(t *testing.T) {
 	want := "2026-12-01\n" +
 		"  17:45-       running thing  (active, 25m planned)\n" +
 		"    (no notes)\n" +
-		"  17:15-17:40  second thing  (time up, 25m planned)\n" +
+		"  17:15-17:40  second thing  (time up, 20m planned)\n" +
 		"    (no notes)\n" +
 		"\n" +
 		"2026-11-30\n" +

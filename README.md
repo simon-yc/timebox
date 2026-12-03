@@ -22,6 +22,8 @@ A session is running until its end, then time-up until you start the next one or
 
 `extend` adds time to the running or timed-up session and runs a countdown of its own, like `start`. Before time-up it adds to the current end; after time-up it counts from now. If another pane's timer is still counting, it notices the new end, says so, and exits, so only one timer reminds you.
 
+Planned time is the sum of a session's timed windows (the start duration plus each extension), so time-up idle before an `extend` is not counted. `log` and `status` show it.
+
 Ctrl+C or closing the timer pane does not stop the session; keep adding notes, check `status`, and run `stop` when done.
 
 The database is `~/.local/share/timebox-go/timebox.sqlite3`. Set `TIMEBOX_GO_DB` to use another path.
