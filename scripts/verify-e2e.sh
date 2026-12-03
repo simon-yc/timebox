@@ -100,45 +100,68 @@ echo "$ROW"; echo
 [ "$ROW" = "Extend me|after stop" ] || fail "note did not attach to the stopped task: $ROW"
 "$TB" status | grep -q '^Stopped at ' || fail "status does not show the stopped state"
 
-echo "== 7. two tasks, stopped early; extend the first by id makes it current with a new window"
+echo "== 7. switching: start B stops A, start A by id stops B, notes and windows follow"
 "$TB" start 10m "Alpha" >"$WORK/alpha.log" 2>&1 &
 TIMER=$!
 wait_active "Task: #4 Alpha"
-run "$TB" stop
-wait_exit "$TIMER" || fail "alpha timer exited non-zero"
 "$TB" start 10m "Beta" >"$WORK/beta.log" 2>&1 &
-TIMER=$!
-wait_active "Task: #5 Beta"
-run "$TB" stop
-wait_exit "$TIMER" || fail "beta timer exited non-zero"
-TIMER=
-"$TB" extend 5m '#4' >"$WORK/ext2.log" 2>&1 &
 EXT=$!
+wait_exit "$TIMER" || fail "alpha timer exited non-zero after the switch"
+TIMER=
+echo "\$ cat alpha.log   # Alpha's timer pane, after Beta started"
+tr '\r' '\n' <"$WORK/alpha.log" | grep -v '^Remaining' ; echo
+tr '\r' '\n' <"$WORK/alpha.log" | grep -qx 'Timer stopped\.' || fail "alpha timer did not report the stop"
+wait_active "Task: #5 Beta"
+echo "\$ cat beta.log   # Beta's pane"
+tr '\r' '\n' <"$WORK/beta.log" | grep -v '^Remaining' ; echo
+grep -Eq '^Stopped #4 "Alpha" after [0-9hms]+ \(total [0-9hms]+\)\.$' "$WORK/beta.log" || fail "start did not report stopping Alpha"
+"$TB" start 5m 4 >"$WORK/alpha2.log" 2>&1 &
+TIMER=$!
+wait_exit "$EXT" || fail "beta timer exited non-zero after the switch"
+EXT=
+tr '\r' '\n' <"$WORK/beta.log" | grep -qx 'Timer stopped\.' || fail "beta timer did not report the stop"
 wait_active "Task: #4 Alpha"
+echo "\$ cat alpha2.log   # resumed Alpha's pane"
+tr '\r' '\n' <"$WORK/alpha2.log" | grep -v '^Remaining' ; echo
+grep -Eq '^Stopped #5 "Beta" after [0-9hms]+ \(total [0-9hms]+\)\.$' "$WORK/alpha2.log" || fail "resume did not report stopping Beta"
 run "$TB" note "alpha again"
-echo "\$ timebox extend 5m 5   # while Alpha's window runs"
-ERR=$("$TB" extend 5m 5 2>&1) && fail "extend of another task accepted while a window runs"
-echo "$ERR"; echo
-[ "$ERR" = 'Error: #4 "Alpha" is still running. Run "timebox stop" first.' ] || fail "unexpected refusal: $ERR"
-ERR=$("$TB" extend 5m 99 2>&1) && fail "extend of an unknown task accepted"
-[ "$ERR" = 'Error: no task #99. Run "timebox log" to see task ids.' ] || fail "unexpected unknown-id error: $ERR"
-"$TB" extend 3h 4 >/dev/null 2>&1 && fail "3h extend accepted"
-"$TB" start 3h "too long" >/dev/null 2>&1 && fail "3h start accepted"
-LOG=$("$TB" log)
-echo "\$ timebox log"; echo "$LOG"; echo
-echo "$LOG" | grep -Eq '^#4  Alpha  5m([0-9]+s)? total, running  last ' || fail "log does not show Alpha running with a 5m window added"
-echo "$LOG" | grep -Eq '^#5  Beta  [0-9]+s total  last ' || fail "log does not show Beta with its elapsed time"
-A=$(echo "$LOG" | grep -n '^#4  Alpha' | cut -d: -f1); B=$(echo "$LOG" | grep -n '^#5  Beta' | cut -d: -f1)
-[ -n "$A" ] && [ -n "$B" ] && [ "$A" -lt "$B" ] || fail "Alpha is not listed before Beta"
-echo "$LOG" | sed -n "$((A+1))p" | grep -q '\] alpha again$' || fail "the note is not listed under Alpha"
 NOTE=$(sqlite3 "$TIMEBOX_GO_DB" "SELECT task_id FROM notes WHERE body = 'alpha again';")
 [ "$NOTE" = 4 ] || fail "note landed on task $NOTE, not 4"
+
+echo "== 8. tasks and show"
+TASKS=$("$TB" tasks)
+echo "\$ timebox tasks"; echo "$TASKS"; echo
+echo "$TASKS" | head -1 | grep -Eq '^#4  Alpha  today [0-9hms]+  total [0-9hms]+, running  last [0-9:]+$' || fail "tasks does not list Alpha first, running"
+echo "$TASKS" | sed -n 2p | grep -Eq '^#5  Beta  today [0-9hms]+  total [0-9hms]+  last [0-9:]+$' || fail "tasks does not list Beta second"
+[ "$("$TB" tasks 2 | wc -l)" -eq 2 ] || fail "tasks 2 did not list 2 tasks"
+SHOW=$("$TB" show '#4')
+echo "\$ timebox show '#4'"; echo "$SHOW"; echo
+WINDOWS=$(echo "$SHOW" | grep -E '^  [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}  ')
+[ "$(echo "$WINDOWS" | wc -l)" -eq 2 ] || fail "show does not list 2 windows"
+echo "$WINDOWS" | sed -n 1p | grep -q ' (stopped early)$' || fail "first window is not marked stopped early"
+echo "$WINDOWS" | sed -n 2p | grep -q ' (running)$' || fail "second window is not marked running"
+echo "$SHOW" | grep -qx '#4 Alpha' || fail "show has no header"
+echo "$SHOW" | grep -q '\] alpha again$' || fail "show does not list the note"
+
+echo "== 9. refusals change nothing"
+ERR=$("$TB" start 5m 4 2>&1) && fail "resume of the running task accepted"
+echo "\$ timebox start 5m 4   # Alpha is running"; echo "$ERR"; echo
+[ "$ERR" = 'Error: #4 "Alpha" is already running. Use "timebox extend" to add time.' ] || fail "unexpected refusal: $ERR"
+ERR=$("$TB" start 5m 99 2>&1) && fail "start of an unknown task accepted"
+[ "$ERR" = 'Error: no task #99. Run "timebox tasks" to see task ids.' ] || fail "unexpected unknown-id error: $ERR"
+ERR=$("$TB" show 99 2>&1) && fail "show of an unknown task accepted"
+[ "$ERR" = 'Error: no task #99. Run "timebox tasks" to see task ids.' ] || fail "unexpected show error: $ERR"
+RC=0; "$TB" extend 5m 4 >/dev/null 2>&1 || RC=$?
+[ "$RC" = 2 ] || fail "extend with an id exited $RC, want 2"
+"$TB" extend 3h >/dev/null 2>&1 && fail "3h extend accepted"
+"$TB" start 3h "too long" >/dev/null 2>&1 && fail "3h start accepted"
+RC=0; echo "a name" | "$TB" start 5m >/dev/null 2>&1 || RC=$?
+[ "$RC" = 2 ] || fail "bare start without a terminal exited $RC, want 2"
+[ "$(sqlite3 "$TIMEBOX_GO_DB" "SELECT count(*) FROM tasks;")" = 5 ] || fail "a refused command created a task"
 [ "$(sqlite3 "$TIMEBOX_GO_DB" "SELECT count(*) FROM windows WHERE task_id = 4;")" = 2 ] || fail "Alpha does not have 2 windows"
 run "$TB" stop
-wait_exit "$EXT" || fail "extend timer exited non-zero after stop"
-EXT=
-echo "\$ cat ext2.log   # extend timer pane"
-tr '\r' '\n' <"$WORK/ext2.log" | grep -v '^Remaining' ; echo
-tr '\r' '\n' <"$WORK/ext2.log" | grep -Eq '^Extended #4 "Alpha" by 5m\. Now ends at [0-9:]+\. Total: 5m([0-9]+s)?\.$' || fail "extend did not report Alpha's total"
+wait_exit "$TIMER" || fail "resumed alpha timer exited non-zero after stop"
+TIMER=
+tr '\r' '\n' <"$WORK/alpha2.log" | grep -qx 'Timer stopped\.' || fail "resumed alpha timer did not report the stop"
 
 echo "PASS"

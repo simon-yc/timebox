@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,12 +21,18 @@ import (
 )
 
 const usage = `Usage:
-  timebox start <duration> <name...>   start a task and count down until time is up (e.g. 25m, 1h, 90s; max 2h)
-  timebox extend <duration> [id]       add a window to the current task, or to task <id> (3 or #3), and count down again (max 2h)
+  timebox start <duration> <name...>   start a new task and count down (e.g. 25m, 1h, 90s; max 2h)
+  timebox start <duration> <id>        resume task 3 (or #3); a lone number is an id, not a name
+  timebox start <duration>             pick a recent task or type a new name (needs a terminal)
+  timebox extend <duration>            add time to the current task and count down again (max 2h)
   timebox note <text...>               save a timestamped note on the current task, even after its timer ended
   timebox status                       show the current task, its total time, and its notes
   timebox stop                         stop the running timer early
+  timebox tasks [n]                    list the n (default 10) most recent tasks with today's and total time
+  timebox show <id>                    show a task's windows and notes
   timebox log [window]                 show tasks worked on in the last 24h (or 3d, 36h, ...) with total time and notes
+
+Starting a task while a timer runs stops that timer first.
 `
 
 const timeFmt = "15:04:05"
@@ -32,9 +40,24 @@ const timeFmt = "15:04:05"
 // maxWindow caps each start or extend.
 const maxWindow = 2 * time.Hour
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+const (
+	defaultTasks = 10
+	maxTasks     = 100
+	maxPicks     = 9
+)
 
-func run(args []string, stdout, stderr io.Writer) int {
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, isTerminal(os.Stdin), os.Stdout, os.Stderr))
+}
+
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// run executes one command line. in and tty are stdin and whether it is a
+// terminal; only a bare start reads it, to pick a task.
+func run(args []string, in io.Reader, tty bool, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -50,9 +73,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	)
 	switch cmd {
 	case "start":
-		req.d, req.text, err = parseStart(rest)
+		req.d, req.text, req.taskID, err = parseStart(rest)
+		if err == nil && req.text == "" && req.taskID == nil && !tty {
+			err = errors.New("start needs a task name or id when stdin is not a terminal")
+		}
 	case "extend":
-		req.d, req.taskID, err = parseExtend(rest)
+		req.d, err = parseExtend(rest)
+	case "tasks":
+		req.n, err = parseTasks(rest)
+	case "show":
+		req.taskID, err = parseShow(rest)
 	case "note":
 		req.text, err = parseNote(rest)
 	case "log":
@@ -83,7 +113,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	code, err := dispatch(cmd, req, st, stdout, stderr)
+	code, err := dispatch(cmd, req, st, in, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 	}
@@ -92,30 +122,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 // request is the parsed command line. text is the task name for start, the
 // note body for note, and the window label for log; d is the duration for start
-// and extend, and the window for log.
+// and extend, and the window for log. taskID is the task start resumes or show
+// shows, and n is how many tasks tasks lists.
 type request struct {
 	d      time.Duration
 	text   string
 	taskID *int64
+	n      int
 }
 
-func dispatch(cmd string, req request, st *store.Store, stdout, stderr io.Writer) (int, error) {
+func dispatch(cmd string, req request, st *store.Store, in io.Reader, stdout, stderr io.Writer) (int, error) {
 	switch cmd {
 	case "start":
-		t, w, err := st.Start(req.text, req.d, time.Now())
-		if code, ok := reportOpenFailure(err, req.taskID, stderr); ok {
-			return code, nil
+		t, w, code, err := begin(req, st, in, stdout, stderr, time.Now())
+		if code != 0 {
+			return code, err
 		}
-		if err != nil {
-			return 1, err
-		}
-		fmt.Fprintf(stdout, "Task: #%d %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the task saved; use \"timebox note\" from another pane.\n",
-			t.ID, t.Name, req.d, w.StartedAt.Format(timeFmt), w.EndsAt.Format(timeFmt))
 		return runCountdown(stdout, stderr, st, t.Name, w), nil
 
 	case "extend":
-		t, w, err := st.Extend(req.d, time.Now(), req.taskID)
-		if code, ok := reportOpenFailure(err, req.taskID, stderr); ok {
+		t, w, err := st.Extend(req.d, time.Now())
+		if code, ok := reportRefusal(err, nil, stderr); ok {
 			return code, nil
 		}
 		if err != nil {
@@ -164,6 +191,32 @@ func dispatch(cmd string, req request, st *store.Store, stdout, stderr io.Writer
 		}
 		fmt.Fprint(stdout, renderStatus(t, w, notes, time.Now()))
 
+	case "tasks":
+		now := time.Now()
+		tasks, err := st.Recent(req.n, midnight(now))
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprint(stdout, renderTasks(tasks, runningTask(st, now), now))
+
+	case "show":
+		t, err := st.Task(*req.taskID)
+		if code, ok := reportRefusal(err, req.taskID, stderr); ok {
+			return code, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		windows, err := st.Windows(t.ID)
+		if err != nil {
+			return 1, err
+		}
+		notes, err := st.Notes(t.ID)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprint(stdout, renderShow(t, windows, notes, time.Now()))
+
 	case "log":
 		now := time.Now()
 		tasks, err := st.TasksSince(now.Add(-req.d))
@@ -176,11 +229,7 @@ func dispatch(cmd string, req request, st *store.Store, stdout, stderr io.Writer
 				return 1, err
 			}
 		}
-		var running int64
-		if t, w, err := st.Current(); err == nil && w.State(now) == store.Running {
-			running = t.ID
-		}
-		fmt.Fprint(stdout, renderLog(tasks, notes, req.text, now, running))
+		fmt.Fprint(stdout, renderLog(tasks, notes, req.text, now, runningTask(st, now)))
 
 	case "stop":
 		t, _, err := st.Stop(time.Now())
@@ -202,23 +251,120 @@ func dispatch(cmd string, req request, st *store.Store, stdout, stderr io.Writer
 
 const noTask = `Error: no task yet. Start one with "timebox start".`
 
-// reportOpenFailure prints the user-facing error for the ways start and extend
-// can be refused, and returns the exit code. taskID is the id extend was given.
-// ok is false for any other error.
-func reportOpenFailure(err error, taskID *int64, stderr io.Writer) (code int, ok bool) {
+// begin does what start does before the countdown: pick a task when none was
+// named, open its window (stopping the one that runs, if any), and print the
+// switch and the header. A non-zero code means no window opened; err, if set, is
+// for the caller to print, and every other message is already printed.
+func begin(req request, st *store.Store, in io.Reader, stdout, stderr io.Writer, now time.Time) (t store.Task, w store.Window, code int, err error) {
+	name, id := req.text, req.taskID
+	if name == "" && id == nil {
+		name, id, err = pick(st, in, stdout, now)
+		if errors.Is(err, errCancelled) {
+			fmt.Fprintln(stderr, "Cancelled.")
+			return t, w, 1, nil
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return t, w, 1, nil
+		}
+	}
+	t, w, sw, err := st.Start(name, id, req.d, now)
+	if code, ok := reportRefusal(err, id, stderr); ok {
+		return t, w, code, nil
+	}
+	if err != nil {
+		return t, w, 1, err
+	}
+	if sw != nil {
+		fmt.Fprintf(stdout, "Stopped #%d \"%s\" after %s (total %s).\n",
+			sw.Task.ID, sw.Task.Name, formatDuration(sw.Window.StoppedAt.Sub(sw.Window.StartedAt)), formatDuration(sw.Task.Total))
+	}
+	fmt.Fprintf(stdout, "Task: #%d %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the task saved; use \"timebox note\" from another pane.\n",
+		t.ID, t.Name, req.d, w.StartedAt.Format(timeFmt), w.EndsAt.Format(timeFmt))
+	return t, w, 0, nil
+}
+
+var errCancelled = errors.New("cancelled")
+
+// pick lists the recent tasks and reads one line: a listed number or a #id picks
+// that task, a number off the list is refused, any other text is a new task
+// name, and nothing cancels. With no tasks
+// yet it only asks for a name.
+func pick(st *store.Store, in io.Reader, stdout io.Writer, now time.Time) (name string, id *int64, err error) {
+	recent, err := st.Recent(maxPicks, midnight(now))
+	if err != nil {
+		return "", nil, err
+	}
+	if len(recent) == 0 {
+		fmt.Fprint(stdout, "Task name: ")
+	} else {
+		for i, t := range recent {
+			fmt.Fprintf(stdout, "  %d) #%d %s    %s\n", i+1, t.ID, t.Name, formatDuration(t.Total))
+		}
+		fmt.Fprint(stdout, "Pick a number, or type a new task name: ")
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err == io.EOF {
+		fmt.Fprintln(stdout)
+	} else if err != nil {
+		return "", nil, err
+	}
+	line = oneLine(line)
+	if line == "" {
+		return "", nil, errCancelled
+	}
+	if strings.HasPrefix(line, "#") {
+		id, err := parseTaskID(line)
+		if err != nil {
+			return "", nil, err
+		}
+		return "", &id, nil
+	}
+	if len(recent) > 0 && strings.Trim(line, "0123456789") == "" {
+		n, err := strconv.Atoi(line)
+		if err != nil || n < 1 || n > len(recent) {
+			return "", nil, fmt.Errorf("no choice %s; pick 1-%d, a task id like #3, or type a name", line, len(recent))
+		}
+		return "", &recent[n-1].ID, nil
+	}
+	return line, nil, nil
+}
+
+// reportRefusal prints the user-facing error for the ways start, extend and show
+// can be refused, and returns the exit code. taskID is the id the command was
+// given, if any. ok is false for any other error.
+func reportRefusal(err error, taskID *int64, stderr io.Writer) (code int, ok bool) {
 	var running *store.RunningError
 	switch {
 	case errors.As(err, &running):
-		fmt.Fprintf(stderr, "Error: #%d \"%s\" is still running. Run \"timebox stop\" first.\n", running.Task.ID, running.Task.Name)
+		fmt.Fprintf(stderr, "Error: #%d \"%s\" is already running. Use \"timebox extend\" to add time.\n", running.Task.ID, running.Task.Name)
 	case errors.Is(err, store.ErrNoTask):
 		fmt.Fprintln(stderr, noTask)
 	case errors.Is(err, store.ErrUnknownTask) && taskID != nil:
-		fmt.Fprintf(stderr, "Error: no task #%d. Run \"timebox log\" to see task ids.\n", *taskID)
+		fmt.Fprintf(stderr, "Error: no task #%d. Run \"timebox tasks\" to see task ids.\n", *taskID)
 	default:
 		return 0, false
 	}
 	return 1, true
 }
+
+// runningTask is the id of the task whose window is running at now, or 0.
+func runningTask(st *store.Store, now time.Time) int64 {
+	if t, w, err := st.Current(); err == nil && w.State(now) == store.Running {
+		return t.ID
+	}
+	return 0
+}
+
+// midnight is the start of now's local day.
+func midnight(now time.Time) time.Time {
+	y, m, d := now.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+}
+
+// oneLine collapses all whitespace runs to single spaces, so a name cannot
+// carry a newline that would pass for a new log row.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func dbPath() (string, error) {
 	if p, ok := os.LookupEnv("TIMEBOX_GO_DB"); ok {
@@ -234,37 +380,66 @@ func dbPath() (string, error) {
 	return filepath.Join(home, ".local", "share", "timebox-go", "timebox.sqlite3"), nil
 }
 
-func parseStart(args []string) (time.Duration, string, error) {
-	if len(args) == 0 {
-		return 0, "", errors.New("start needs a duration and a name")
+// idArg is how a task id is typed: 3 or #3.
+var idArg = regexp.MustCompile(`^#?[0-9]+$`)
+
+func parseTaskID(arg string) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimPrefix(arg, "#"), 10, 64)
+	if !idArg.MatchString(arg) || err != nil {
+		return 0, fmt.Errorf("invalid task id %q (try 3 or #3)", arg)
 	}
-	d, err := parseDuration(args[0])
-	if err != nil {
-		return 0, "", err
-	}
-	name := strings.Join(strings.Fields(strings.Join(args[1:], " ")), " ")
-	if name == "" {
-		return 0, "", errors.New("start needs a name")
-	}
-	return d, name, nil
+	return id, nil
 }
 
-func parseExtend(args []string) (time.Duration, *int64, error) {
-	if len(args) < 1 || len(args) > 2 {
-		return 0, nil, errors.New("extend takes a duration and an optional task id")
+// parseStart returns the duration and then either a task name, a task id, or
+// neither, which asks for the picker. One token that looks like an id is an id;
+// any other words are a name, so "fix 3 bugs" and "2 3" are names.
+func parseStart(args []string) (time.Duration, string, *int64, error) {
+	if len(args) == 0 {
+		return 0, "", nil, errors.New("start needs a duration")
 	}
 	d, err := parseDuration(args[0])
 	if err != nil {
-		return 0, nil, err
+		return 0, "", nil, err
 	}
-	if len(args) == 1 {
-		return d, nil, nil
+	if len(args) == 2 && idArg.MatchString(args[1]) {
+		id, err := parseTaskID(args[1])
+		if err != nil {
+			return 0, "", nil, err
+		}
+		return d, "", &id, nil
 	}
-	id, err := strconv.ParseInt(strings.TrimPrefix(args[1], "#"), 10, 64)
-	if err != nil || id < 1 {
-		return 0, nil, fmt.Errorf("invalid task id %q (try 3 or #3)", args[1])
+	return d, oneLine(strings.Join(args[1:], " ")), nil, nil
+}
+
+func parseExtend(args []string) (time.Duration, error) {
+	if len(args) != 1 {
+		return 0, errors.New("extend takes a duration")
 	}
-	return d, &id, nil
+	return parseDuration(args[0])
+}
+
+func parseTasks(args []string) (int, error) {
+	switch len(args) {
+	case 0:
+		return defaultTasks, nil
+	case 1:
+	default:
+		return 0, errors.New("tasks takes at most one number")
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 1 || n > maxTasks {
+		return 0, fmt.Errorf("invalid count %q (try 1 to %d)", args[0], maxTasks)
+	}
+	return n, nil
+}
+
+func parseShow(args []string) (*int64, error) {
+	if len(args) != 1 {
+		return nil, errors.New("show takes a task id")
+	}
+	id, err := parseTaskID(args[0])
+	return &id, err
 }
 
 // parseDuration parses the length of one start or extend. Whole seconds keep
@@ -352,14 +527,18 @@ func renderStatus(t store.Task, w store.Window, notes []store.Note, now time.Tim
 	case store.Stopped:
 		fmt.Fprintf(&b, "Stopped at %s %s.\n", w.StoppedAt.Local().Format(timeFmt), carryOn)
 	}
-	fmt.Fprintf(&b, "Notes (%d):\n", len(notes))
+	writeNotes(&b, notes)
+	return b.String()
+}
+
+func writeNotes(b *strings.Builder, notes []store.Note) {
+	fmt.Fprintf(b, "Notes (%d):\n", len(notes))
 	if len(notes) == 0 {
 		b.WriteString("  (none)\n")
 	}
 	for _, n := range notes {
 		b.WriteString(noteLine("  ", n))
 	}
-	return b.String()
 }
 
 // noteLine renders a note as "<indent>[HH:MM:SS] body". Continuation lines of a
@@ -392,16 +571,11 @@ func renderLog(tasks []store.Task, notes map[int64][]store.Note, window string, 
 	}
 	var b strings.Builder
 	for _, t := range tasks {
-		last := t.LastActive.Local()
-		layout := "15:04"
-		if y, m, d := last.Date(); y != now.Year() || m != now.Month() || d != now.Day() {
-			layout = "Jan 02 15:04"
-		}
 		state := ""
 		if t.ID == running {
 			state = ", running"
 		}
-		fmt.Fprintf(&b, "#%d  %s  %s total%s  last %s\n", t.ID, t.Name, formatDuration(t.Total), state, last.Format(layout))
+		fmt.Fprintf(&b, "#%d  %s  %s total%s  last %s\n", t.ID, t.Name, formatDuration(t.Total), state, lastLabel(t.LastActive, now))
 		ns := notes[t.ID]
 		if len(ns) == 0 {
 			b.WriteString("    (no notes)\n")
@@ -410,6 +584,61 @@ func renderLog(tasks []store.Task, notes map[int64][]store.Note, window string, 
 			b.WriteString(noteLine("    ", n))
 		}
 	}
+	return b.String()
+}
+
+// lastLabel is when a task was last active: the time today, else the date too.
+func lastLabel(last, now time.Time) string {
+	last = last.Local()
+	if last.Before(midnight(now)) {
+		return last.Format("Jan 02 15:04")
+	}
+	return last.Format("15:04")
+}
+
+// renderTasks prints one line per task, as the store returns them. running is
+// the id of the task whose window is running, or 0.
+func renderTasks(tasks []store.Task, running int64, now time.Time) string {
+	if len(tasks) == 0 {
+		return "No tasks yet.\n"
+	}
+	var b strings.Builder
+	for _, t := range tasks {
+		state := ""
+		if t.ID == running {
+			state = ", running"
+		}
+		fmt.Fprintf(&b, "#%d  %s  today %s  total %s%s  last %s\n",
+			t.ID, t.Name, formatDuration(t.Today), formatDuration(t.Total), state, lastLabel(t.LastActive, now))
+	}
+	return b.String()
+}
+
+// renderShow prints a task's time, its windows in start order, and its notes.
+func renderShow(t store.Task, windows []store.Window, notes []store.Note, now time.Time) string {
+	var today time.Duration
+	for _, w := range windows {
+		if !w.StartedAt.Before(midnight(now)) {
+			today += w.Length()
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "#%d %s\nToday: %s   Total: %s\nWindows:\n", t.ID, t.Name, formatDuration(today), formatDuration(t.Total))
+	for _, w := range windows {
+		end, note := w.EndsAt, ""
+		switch w.State(now) {
+		case store.Running:
+			note = " (running)"
+		case store.TimeUp:
+			note = " (time up)"
+		case store.Stopped:
+			if w.StoppedAt.Before(w.EndsAt) {
+				end, note = *w.StoppedAt, " (stopped early)"
+			}
+		}
+		fmt.Fprintf(&b, "  %s-%s  %s%s\n", w.StartedAt.Local().Format("Jan 02 15:04"), end.Local().Format("15:04"), formatDuration(w.Length()), note)
+	}
+	writeNotes(&b, notes)
 	return b.String()
 }
 

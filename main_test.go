@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -14,19 +16,44 @@ import (
 )
 
 func TestParseStart(t *testing.T) {
-	d, name, err := parseStart([]string{"25m", "write", "the", "docs"})
-	if err != nil || d != 25*time.Minute || name != "write the docs" {
-		t.Fatalf("got %v %q %v", d, name, err)
+	for _, c := range []struct {
+		args []string
+		name string // "" for none
+		id   int64  // 0 for none
+	}{
+		{[]string{"25m", "write", "the", "docs"}, "write the docs", 0},
+		{[]string{"25m", "write the docs"}, "write the docs", 0},
+		// One id-shaped token is an id; anything else is a name.
+		{[]string{"25m", "3"}, "", 3},
+		{[]string{"25m", "#3"}, "", 3},
+		{[]string{"25m", "#12"}, "", 12},
+		{[]string{"25m", "007"}, "", 7},
+		{[]string{"25m", "fix", "3", "bugs"}, "fix 3 bugs", 0},
+		{[]string{"25m", "2", "3"}, "2 3", 0},
+		{[]string{"25m", "3 4"}, "3 4", 0},
+		{[]string{"25m", "#3x"}, "#3x", 0},
+		{[]string{"25m", "+3"}, "+3", 0},
+		{[]string{"25m", "##3"}, "##3", 0},
+		{[]string{"25m", "#"}, "#", 0},
+		{[]string{"25m", "x"}, "x", 0},
+		// No name asks for the picker.
+		{[]string{"25m"}, "", 0},
+		{[]string{"25m", "  "}, "", 0},
+	} {
+		d, name, id, err := parseStart(c.args)
+		if err != nil || d != 25*time.Minute || name != c.name || (id == nil) != (c.id == 0) || (id != nil && *id != c.id) {
+			t.Errorf("parseStart(%q) = %v %q %v %v, want name %q id %d", c.args, d, name, id, err, c.name, c.id)
+		}
 	}
-	for _, args := range [][]string{nil, {"25m"}, {"25m", "  "}, {"soon", "x"}, {"0s", "x"}, {"-5m", "x"}, {"25", "x"}} {
-		if _, _, err := parseStart(args); err == nil {
+	for _, args := range [][]string{nil, {"soon", "x"}, {"0s", "x"}, {"-5m", "x"}, {"25", "x"}, {"25m", "99999999999999999999"}} {
+		if _, _, _, err := parseStart(args); err == nil {
 			t.Errorf("parseStart(%q) should fail", args)
 		}
 	}
 }
 
 func TestParseStartCollapsesWhitespace(t *testing.T) {
-	_, name, err := parseStart([]string{"25m", "write\n[09:00:00]", "forged\t\r\nrow", "  "})
+	_, name, _, err := parseStart([]string{"25m", "write\n[09:00:00]", "forged\t\r\nrow", "  "})
 	if err != nil || name != "write [09:00:00] forged row" {
 		t.Fatalf("got %q %v", name, err)
 	}
@@ -58,24 +85,47 @@ func TestParseDuration(t *testing.T) {
 }
 
 func TestParseExtend(t *testing.T) {
-	for _, c := range []struct {
-		args []string
-		d    time.Duration
-		id   int64 // 0 for none
-	}{
-		{[]string{"10m"}, 10 * time.Minute, 0},
-		{[]string{"2h", "3"}, 2 * time.Hour, 3},
-		{[]string{"90s", "#3"}, 90 * time.Second, 3},
-		{[]string{"10m", "#12"}, 10 * time.Minute, 12},
-	} {
-		d, id, err := parseExtend(c.args)
-		if err != nil || d != c.d || (id == nil) != (c.id == 0) || (id != nil && *id != c.id) {
-			t.Errorf("parseExtend(%q) = %v %v %v, want %v id %d", c.args, d, id, err, c.d, c.id)
+	for arg, want := range map[string]time.Duration{"10m": 10 * time.Minute, "2h": 2 * time.Hour, "90s": 90 * time.Second} {
+		if d, err := parseExtend([]string{arg}); err != nil || d != want {
+			t.Errorf("parseExtend(%q) = %v %v, want %v", arg, d, err, want)
 		}
 	}
-	for _, args := range [][]string{nil, {"10m", "3", "4"}, {"10m", "x"}, {"10m", "#"}, {"10m", "##3"}, {"10m", "0"}, {"10m", "#0"}, {"10m", "-1"}, {"10m", "1.5"}, {"10m", "99999999999999999999"}, {"soon"}, {"0s"}, {"-5m"}, {"10"}, {"2h1s", "3"}, {"3", "10m"}} {
-		if _, _, err := parseExtend(args); err == nil {
+	// A task id is no longer an argument.
+	for _, args := range [][]string{nil, {"10m", "3"}, {"10m", "#3"}, {"10m", "3", "4"}, {"soon"}, {"0s"}, {"-5m"}, {"10"}, {"3", "10m"}, {"2h1s"}} {
+		if _, err := parseExtend(args); err == nil {
 			t.Errorf("parseExtend(%q) should fail", args)
+		}
+	}
+}
+
+func TestParseTasks(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		n    int
+	}{{nil, 10}, {[]string{"1"}, 1}, {[]string{"25"}, 25}, {[]string{"100"}, 100}} {
+		if n, err := parseTasks(c.args); err != nil || n != c.n {
+			t.Errorf("parseTasks(%q) = %d %v, want %d", c.args, n, err, c.n)
+		}
+	}
+	for _, args := range [][]string{{"0"}, {"101"}, {"-1"}, {"x"}, {"1.5"}, {"#3"}, {"1", "2"}} {
+		if _, err := parseTasks(args); err == nil {
+			t.Errorf("parseTasks(%q) should fail", args)
+		}
+	}
+}
+
+func TestParseShow(t *testing.T) {
+	for _, c := range []struct {
+		arg string
+		id  int64
+	}{{"3", 3}, {"#3", 3}, {"#12", 12}} {
+		if id, err := parseShow([]string{c.arg}); err != nil || *id != c.id {
+			t.Errorf("parseShow(%q) = %v %v, want %d", c.arg, id, err, c.id)
+		}
+	}
+	for _, args := range [][]string{nil, {"x"}, {"#"}, {"##3"}, {"-1"}, {"1.5"}, {"99999999999999999999"}, {"1", "2"}} {
+		if _, err := parseShow(args); err == nil {
+			t.Errorf("parseShow(%q) should fail", args)
 		}
 	}
 }
@@ -405,13 +455,13 @@ func TestCountdown(t *testing.T) {
 func TestRunUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"help"}, {"-h"}, {"--help"}} {
 		var out, errb bytes.Buffer
-		if code := run(args, &out, &errb); code != 0 || !strings.Contains(out.String(), "Usage:") {
+		if code := run(args, strings.NewReader(""), false, &out, &errb); code != 0 || !strings.Contains(out.String(), "Usage:") {
 			t.Errorf("run(%q) = %d %q", args, code, out.String())
 		}
 	}
-	for _, args := range [][]string{{"bogus"}, {"extend"}, {"extend", "10m", "5m"}, {"extend", "10m", "3", "4"}, {"extend", "10m", "x"}, {"extend", "10m", "0"}, {"extend", "10m", "#-1"}, {"extend", "soon"}, {"extend", "0s"}, {"extend", "-5m"}, {"extend", "3h"}, {"extend", "2h1s", "3"}, {"start", "3h", "x"}, {"start", "2h1s", "x"}, {"start"}, {"start", "25m"}, {"note", " "}, {"status", "x"}, {"stop", "x"}, {"log", "1h", "2h"}, {"log", "soon"}, {"log", "0d"}, {"log", "-1h"}, {"log", "99999999d"}, {"start", "500ms", "x"}, {"start", "2562047h", "x"}, {"extend", "2562047h"}, {"extend", "1300ms"}} {
+	for _, args := range [][]string{{"bogus"}, {"extend"}, {"extend", "10m", "5m"}, {"extend", "10m", "3"}, {"extend", "10m", "#3"}, {"extend", "10m", "3", "4"}, {"extend", "soon"}, {"extend", "0s"}, {"extend", "-5m"}, {"extend", "3h"}, {"extend", "2h1s"}, {"tasks", "0"}, {"tasks", "101"}, {"tasks", "x"}, {"tasks", "1", "2"}, {"show"}, {"show", "x"}, {"show", "#"}, {"show", "1", "2"}, {"start", "3h", "x"}, {"start", "2h1s", "x"}, {"start"}, {"start", "25m"}, {"note", " "}, {"status", "x"}, {"stop", "x"}, {"log", "1h", "2h"}, {"log", "soon"}, {"log", "0d"}, {"log", "-1h"}, {"log", "99999999d"}, {"start", "500ms", "x"}, {"start", "2562047h", "x"}, {"extend", "2562047h"}, {"extend", "1300ms"}} {
 		var out, errb bytes.Buffer
-		if code := run(args, &out, &errb); code != 2 || !strings.Contains(errb.String(), "Usage:") {
+		if code := run(args, strings.NewReader(""), false, &out, &errb); code != 2 || !strings.Contains(errb.String(), "Usage:") {
 			t.Errorf("run(%q) = %d %q", args, code, errb.String())
 		}
 	}
@@ -420,7 +470,7 @@ func TestRunUsage(t *testing.T) {
 func TestRunHelpAfterCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
 	t.Setenv("TIMEBOX_GO_DB", path)
-	cmds := [][]string{{"start", "25m", "x"}, {"start"}, {"extend", "10m"}, {"extend", "10m", "#3"}, {"extend"}, {"note", "x"}, {"note"}, {"status"}, {"stop"}, {"log", "3d"}, {"log"}}
+	cmds := [][]string{{"start", "25m", "x"}, {"start", "25m", "#3"}, {"start"}, {"extend", "10m"}, {"extend"}, {"note", "x"}, {"note"}, {"status"}, {"stop"}, {"tasks", "5"}, {"tasks"}, {"show", "3"}, {"show"}, {"log", "3d"}, {"log"}}
 	for _, flag := range []string{"-h", "--help"} {
 		for _, c := range cmds {
 			for _, args := range [][]string{append(slices.Clone(c[:1]), flag), append(slices.Clone(c), flag)} {
@@ -441,10 +491,10 @@ func TestRunHelpAfterCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, _, err := st.Start("focus", 20*time.Minute, time.Now()); err != nil {
+	if _, _, _, err := st.Start("focus", nil, 20*time.Minute, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"note", "--help"}, {"stop", "-h"}, {"start", "25m", "--help"}, {"extend", "5m", "-h"}, {"extend", "5m", "1", "-h"}} {
+	for _, args := range [][]string{{"note", "--help"}, {"stop", "-h"}, {"start", "25m", "--help"}, {"start", "25m", "1", "-h"}, {"extend", "5m", "-h"}, {"tasks", "-h"}, {"show", "1", "-h"}} {
 		if code, out, _ := runCLI(args...); code != 0 || out != usage {
 			t.Errorf("run(%q) = %d %q", args, code, out)
 		}
@@ -462,10 +512,11 @@ func TestRunHelpAfterCommand(t *testing.T) {
 	}
 }
 
-// runCLI runs the CLI against the database at the TIMEBOX_GO_DB path.
+// runCLI runs the CLI against the database at the TIMEBOX_GO_DB path, with an
+// empty stdin that is not a terminal.
 func runCLI(args ...string) (code int, stdout, stderr string) {
 	var out, errb bytes.Buffer
-	code = run(args, &out, &errb)
+	code = run(args, strings.NewReader(""), false, &out, &errb)
 	return code, out.String(), errb.String()
 }
 
@@ -477,8 +528,11 @@ func TestRunWithoutRunningWindow(t *testing.T) {
 	if code, out, errs := runCLI("extend", "10m"); code != 1 || out != "" || errs != noTask {
 		t.Fatalf("extend, no task: code=%d out=%q err=%q", code, out, errs)
 	}
-	if code, out, errs := runCLI("extend", "10m", "#1"); code != 1 || out != "" || errs != "Error: no task #1. Run \"timebox log\" to see task ids.\n" {
-		t.Fatalf("extend unknown id: code=%d out=%q err=%q", code, out, errs)
+	if code, out, errs := runCLI("show", "#1"); code != 1 || out != "" || errs != "Error: no task #1. Run \"timebox tasks\" to see task ids.\n" {
+		t.Fatalf("show unknown id: code=%d out=%q err=%q", code, out, errs)
+	}
+	if code, out, _ := runCLI("tasks"); code != 0 || out != "No tasks yet.\n" {
+		t.Fatalf("tasks, no task: code=%d out=%q", code, out)
 	}
 	if code, out, errs := runCLI("note", "x"); code != 1 || out != "" || errs != noTask {
 		t.Fatalf("note, no task: code=%d out=%q err=%q", code, out, errs)
@@ -498,15 +552,8 @@ func TestRunWithoutRunningWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, _, err := st.Start("focus", 20*time.Minute, time.Now()); err != nil {
+	if _, _, _, err := st.Start("focus", nil, 20*time.Minute, time.Now()); err != nil {
 		t.Fatal(err)
-	}
-	const running = "Error: #1 \"focus\" is still running. Run \"timebox stop\" first.\n"
-	if code, out, errs := runCLI("start", "5m", "other"); code != 1 || out != "" || errs != running {
-		t.Fatalf("start while running: code=%d out=%q err=%q", code, out, errs)
-	}
-	if code, out, errs := runCLI("extend", "5m", "9"); code != 1 || out != "" || errs != "Error: no task #9. Run \"timebox log\" to see task ids.\n" {
-		t.Fatalf("extend unknown id while running: code=%d out=%q err=%q", code, out, errs)
 	}
 	if code, out, _ := runCLI("stop"); code != 0 || out != "Stopped \"focus\". Kept 0 note(s).\n" {
 		t.Fatalf("stop: code=%d out=%q", code, out)
@@ -537,15 +584,15 @@ func TestRunAfterSwitching(t *testing.T) {
 
 	now := time.Now()
 	at := func(d time.Duration) time.Time { return now.Add(d) }
-	a, _, err := st.Start("task A", 10*time.Minute, at(-3*time.Hour))
+	a, _, _, err := st.Start("task A", nil, 10*time.Minute, at(-3*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.Start("task B", 10*time.Minute, at(-2*time.Hour)); err != nil {
+	if _, _, _, err := st.Start("task B", nil, 10*time.Minute, at(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, w, err := st.Extend(5*time.Minute, at(-time.Hour), &a.ID); err != nil || w.TaskID != a.ID {
-		t.Fatalf("Extend A: %+v, %v", w, err)
+	if _, w, _, err := st.Start("", &a.ID, 15*time.Minute, at(-time.Hour)); err != nil || w.TaskID != a.ID {
+		t.Fatalf("resume A: %+v, %v", w, err)
 	}
 	if _, err := st.AddNote("on A", at(-50*time.Minute)); err != nil {
 		t.Fatal(err)
@@ -554,7 +601,7 @@ func TestRunAfterSwitching(t *testing.T) {
 	code, out, _ := runCLI("log")
 	lines := strings.Split(out, "\n")
 	if code != 0 || len(lines) < 5 ||
-		!strings.HasPrefix(lines[0], "#1  task A  15m total  last ") ||
+		!strings.HasPrefix(lines[0], "#1  task A  25m total  last ") ||
 		!strings.HasSuffix(lines[1], "] on A") ||
 		!strings.HasPrefix(lines[2], "#2  task B  10m total  last ") || lines[3] != "    (no notes)" {
 		t.Fatalf("log: code=%d out=\n%s", code, out)
@@ -563,7 +610,339 @@ func TestRunAfterSwitching(t *testing.T) {
 		t.Fatalf("log 90m should list only the task with a recent window, got:\n%s", out)
 	}
 	if code, out, _ := runCLI("status"); code != 0 ||
-		!strings.HasPrefix(out, "Task: #1 task A\nTotal: 15m\n") || !strings.Contains(out, "Time is up ") {
+		!strings.HasPrefix(out, "Task: #1 task A\nTotal: 25m\n") || !strings.Contains(out, "Time is up ") {
 		t.Fatalf("status: code=%d out=\n%s", code, out)
+	}
+}
+
+func openTemp(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "timebox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// beginCLI runs start up to its countdown, which the tests cannot wait out.
+func beginCLI(t *testing.T, st *store.Store, now time.Time, input string, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	d, name, id, err := parseStart(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	_, _, code, err = begin(request{d: d, text: name, taskID: id}, st, strings.NewReader(input), &out, &errb, now)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	return code, out.String(), errb.String()
+}
+
+func TestStartSwitchesAndResumesFromCLI(t *testing.T) {
+	st := openTemp(t)
+	at := func(m int) time.Time {
+		return time.Date(2026, 12, 2, 9, 0, 0, 0, time.Local).Add(time.Duration(m) * time.Minute)
+	}
+	header := func(id int, name, dur string, start, end time.Time) string {
+		return fmt.Sprintf("Task: #%d %s\nDuration: %s\nStarted: %s\nEnds: %s\nCtrl+C or closing this pane keeps the task saved; use \"timebox note\" from another pane.\n",
+			id, name, dur, start.Format(timeFmt), end.Format(timeFmt))
+	}
+
+	code, out, errs := beginCLI(t, st, at(0), "", "1h", "review", "PR")
+	if code != 0 || errs != "" || out != header(1, "review PR", "1h0m0s", at(0), at(60)) {
+		t.Fatalf("first start: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// Starting another task 12m in stops the first one there.
+	code, out, errs = beginCLI(t, st, at(12), "", "25m", "write", "the", "report")
+	want := "Stopped #1 \"review PR\" after 12m (total 12m).\n" + header(2, "write the report", "25m0s", at(12), at(37))
+	if code != 0 || errs != "" || out != want {
+		t.Fatalf("switch: code=%d out=%q err=%q\nwant %q", code, out, errs, want)
+	}
+	if ws, _ := st.Windows(1); len(ws) != 1 || ws[0].StoppedAt == nil || !ws[0].StoppedAt.Equal(at(12)) {
+		t.Fatalf("window of #1 = %+v, want stopped at 12m", ws)
+	}
+	if cur, w, _ := st.Current(); cur.ID != 2 || w.StoppedAt != nil {
+		t.Fatalf("current = %+v %+v, want #2 running", cur, w)
+	}
+
+	// A lone number resumes that task and reports what it stopped.
+	code, out, errs = beginCLI(t, st, at(20), "", "10m", "#1")
+	want = "Stopped #2 \"write the report\" after 8m (total 8m).\n" + header(1, "review PR", "10m0s", at(20), at(30))
+	if code != 0 || errs != "" || out != want {
+		t.Fatalf("resume: code=%d out=%q err=%q\nwant %q", code, out, errs, want)
+	}
+
+	// Resuming the running task is refused and changes nothing.
+	w1, _ := st.Windows(1)
+	w2, _ := st.Windows(2)
+	code, out, errs = beginCLI(t, st, at(21), "", "10m", "1")
+	if code != 1 || out != "" || errs != "Error: #1 \"review PR\" is already running. Use \"timebox extend\" to add time.\n" {
+		t.Fatalf("resume running: code=%d out=%q err=%q", code, out, errs)
+	}
+	if a, b := mustWindows(t, st, 1), mustWindows(t, st, 2); !reflect.DeepEqual(a, w1) || !reflect.DeepEqual(b, w2) {
+		t.Fatalf("a refused resume changed the database:\n%+v %+v\nwas\n%+v %+v", a, b, w1, w2)
+	}
+
+	// An unknown id creates nothing.
+	code, out, errs = beginCLI(t, st, at(21), "", "10m", "9")
+	if code != 1 || out != "" || errs != "Error: no task #9. Run \"timebox tasks\" to see task ids.\n" {
+		t.Fatalf("unknown id: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// A time-up window closes at its deadline, quietly.
+	code, out, _ = beginCLI(t, st, at(45), "", "10m", "next", "up")
+	if code != 0 || out != header(3, "next up", "10m0s", at(45), at(55)) {
+		t.Fatalf("after time-up: code=%d out=%q", code, out)
+	}
+	if ws := mustWindows(t, st, 1); ws[1].StoppedAt == nil || !ws[1].StoppedAt.Equal(at(30)) {
+		t.Fatalf("time-up window = %+v, want closed at its deadline", ws[1])
+	}
+}
+
+func mustWindows(t *testing.T, st *store.Store, id int64) []store.Window {
+	t.Helper()
+	ws, err := st.Windows(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
+
+func TestStartPicker(t *testing.T) {
+	at := func(m int) time.Time {
+		return time.Date(2026, 12, 2, 9, 0, 0, 0, time.Local).Add(time.Duration(m) * time.Minute)
+	}
+	seed := func(t *testing.T) *store.Store {
+		st := openTemp(t)
+		for i, c := range []struct {
+			name string
+			d    time.Duration
+		}{{"plan the week", time.Hour}, {"review PR", 25 * time.Minute}, {"write the report", 70 * time.Minute}} {
+			if _, _, _, err := st.Start(c.name, nil, c.d, at(i*100)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := st.Stop(at(i*100 + int(c.d/time.Minute))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Resuming #1 makes it the most recent.
+		one := int64(1)
+		if _, _, _, err := st.Start("", &one, 5*time.Minute, at(400)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.Stop(at(405)); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	const list = "  1) #1 plan the week    1h5m\n" +
+		"  2) #3 write the report    1h10m\n" +
+		"  3) #2 review PR    25m\n" +
+		"Pick a number, or type a new task name: "
+	now := at(500)
+
+	for _, c := range []struct {
+		name, input string
+		wantTask    string // the task the window opens on
+	}{
+		{"a number resumes that task", "2\n", "#3 write the report"},
+		{"the first number", " 1 \n", "#1 plan the week"},
+		{"text creates a task", "  fix   the\tbug \n", "#4 fix the bug"},
+		{"an id with a hash resumes that task", "#2\n", "#2 review PR"},
+		{"no newline at the end of input", "3", "#2 review PR"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := seed(t)
+			code, out, errs := beginCLI(t, st, now, c.input, "20m")
+			if code != 0 || errs != "" || !strings.HasPrefix(out, list) || !strings.Contains(out, "Task: "+c.wantTask+"\n") {
+				t.Fatalf("code=%d err=%q out=\n%s\nwant list then Task: %s", code, errs, out, c.wantTask)
+			}
+			t.Logf("input %q\n%s", c.input, out)
+		})
+	}
+
+	for _, input := range []string{"7\n", "0\n"} {
+		st := seed(t)
+		code, out, errs := beginCLI(t, st, now, input, "20m")
+		if code != 1 || !strings.Contains(errs, "no choice") || strings.Contains(out, "Task: ") {
+			t.Errorf("input %q: code=%d err=%q out=%q; want a refusal, not a task named after the number", input, code, errs, out)
+		}
+		if tasks, _ := st.Recent(10, now); len(tasks) != 3 {
+			t.Errorf("input %q left %d tasks, want 3", input, len(tasks))
+		}
+	}
+
+	for _, input := range []string{"\n", "   \n", ""} {
+		st := seed(t)
+		code, out, errs := beginCLI(t, st, now, input, "20m")
+		if code != 1 || errs != "Cancelled.\n" || !strings.HasPrefix(out, list) || strings.Contains(out, "Task: ") {
+			t.Errorf("input %q: code=%d err=%q out=%q", input, code, errs, out)
+		}
+		if tasks, _ := st.Recent(10, now); len(tasks) != 3 {
+			t.Errorf("a cancelled picker left %d tasks, want 3", len(tasks))
+		}
+	}
+
+	t.Run("only nine tasks are listed", func(t *testing.T) {
+		st := openTemp(t)
+		for i := range 12 {
+			if _, _, _, err := st.Start(fmt.Sprintf("task %d", i+1), nil, time.Minute, at(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, out, _ := beginCLI(t, st, now, "\n", "20m")
+		if got := strings.Count(out, ") #"); got != 9 || !strings.HasPrefix(out, "  1) #12 task 12    1m\n") {
+			t.Errorf("listed %d tasks:\n%s", got, out)
+		}
+	})
+
+	t.Run("no tasks yet only asks for a name", func(t *testing.T) {
+		st := openTemp(t)
+		code, out, errs := beginCLI(t, st, now, "1\n", "20m")
+		if code != 0 || errs != "" || !strings.HasPrefix(out, "Task name: Task: #1 1\n") {
+			t.Fatalf("code=%d err=%q out=%q", code, errs, out)
+		}
+		st = openTemp(t)
+		if code, out, errs := beginCLI(t, st, now, "\n", "20m"); code != 1 || errs != "Cancelled.\n" || out != "Task name: " {
+			t.Errorf("cancel: code=%d err=%q out=%q", code, errs, out)
+		}
+	})
+
+	t.Run("without a terminal it is a usage error and opens nothing", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "timebox.db")
+		t.Setenv("TIMEBOX_GO_DB", path)
+		var out, errb bytes.Buffer
+		code := run([]string{"start", "5m"}, strings.NewReader("a name\n"), false, &out, &errb)
+		if code != 2 || out.Len() != 0 || !strings.Contains(errb.String(), "Error: start needs a task name or id when stdin is not a terminal") || !strings.Contains(errb.String(), "Usage:") {
+			t.Fatalf("code=%d out=%q err=%q", code, out.String(), errb.String())
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("the usage error opened the database: %v", err)
+		}
+	})
+}
+
+func TestRenderTasks(t *testing.T) {
+	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, time.Local) }
+	now := at(3, 15, 0)
+	tasks := []store.Task{
+		{ID: 3, Name: "write the report", Today: 25 * time.Minute, Total: 70 * time.Minute, LastActive: at(3, 14, 20)},
+		{ID: 2, Name: "review PR", Today: 0, Total: 47 * time.Minute, LastActive: at(2, 14, 5)},
+		{ID: 1, Name: "plan the week", Today: 90 * time.Second, Total: time.Hour, LastActive: at(3, 0, 0)},
+	}
+	want := "#3  write the report  today 25m  total 1h10m  last 14:20\n" +
+		"#2  review PR  today 0s  total 47m  last Dec 02 14:05\n" +
+		"#1  plan the week  today 1m30s  total 1h  last 00:00\n"
+	if got := renderTasks(tasks, 0, now); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if got := renderTasks(tasks[:1], 3, now); got != "#3  write the report  today 25m  total 1h10m, running  last 14:20\n" {
+		t.Errorf("running:\n%s", got)
+	}
+	if got := renderTasks(nil, 0, now); got != "No tasks yet.\n" {
+		t.Errorf("empty = %q", got)
+	}
+}
+
+func TestRenderShow(t *testing.T) {
+	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, time.Local) }
+	win := func(start, end time.Time, stopped *time.Time) store.Window {
+		return store.Window{StartedAt: start, EndsAt: end, StoppedAt: stopped, Planned: end.Sub(start)}
+	}
+	ptr := func(t time.Time) *time.Time { return &t }
+	task := store.Task{ID: 3, Name: "write the report", Total: 70 * time.Minute}
+	notes := []store.Note{{Body: "one\ntwo", CreatedAt: at(3, 9, 5)}}
+
+	// Yesterday's windows are in the total but not in today's figure.
+	closed := []store.Window{
+		win(at(2, 14, 5), at(2, 14, 30), ptr(at(2, 14, 30))), // closed at its deadline
+		win(at(2, 16, 0), at(2, 16, 25), ptr(at(2, 16, 10))), // stopped early
+		win(at(3, 9, 0), at(3, 9, 25), ptr(at(3, 9, 40))),    // stopped after its deadline
+	}
+	now := at(3, 11, 0)
+	want := "#3 write the report\n" +
+		"Today: 25m   Total: 1h10m\n" +
+		"Windows:\n" +
+		"  Dec 02 14:05-14:30  25m\n" +
+		"  Dec 02 16:00-16:10  10m (stopped early)\n" +
+		"  Dec 03 09:00-09:25  25m\n" +
+		"Notes (1):\n" +
+		"  [09:05:00] one\n" +
+		"             two\n"
+	if got := renderShow(task, closed, notes, now); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	open := win(at(3, 10, 0), at(3, 10, 25), nil)
+	for _, c := range []struct {
+		now  time.Time
+		want string
+	}{
+		{at(3, 10, 10), "  Dec 03 10:00-10:25  25m (running)\n"},
+		{at(3, 10, 25), "  Dec 03 10:00-10:25  25m (time up)\n"},
+		{at(3, 12, 0), "  Dec 03 10:00-10:25  25m (time up)\n"},
+	} {
+		got := renderShow(task, []store.Window{open}, nil, c.now)
+		if !strings.Contains(got, "Windows:\n"+c.want+"Notes (0):\n  (none)\n") || !strings.Contains(got, "Today: 25m   Total: 1h10m\n") {
+			t.Errorf("at %v:\n%s", c.now.Format(timeFmt), got)
+		}
+	}
+}
+
+// TestRunTasksAndShow drives tasks and show against a real database. The windows
+// are far enough in the past, or exactly now, that midnight cannot move them.
+func TestRunTasksAndShow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	t.Setenv("TIMEBOX_GO_DB", path)
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	old := now.Add(-30 * time.Hour)
+	for _, c := range []struct {
+		name string
+		at   time.Time
+	}{{"plan the week", old}, {"review PR", old.Add(time.Hour)}} {
+		if _, _, _, err := st.Start(c.name, nil, 25*time.Minute, c.at); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.Stop(c.at.Add(10 * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := st.Start("write the report", nil, 20*time.Minute, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddNote("first\nsecond", now); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, _ := runCLI("tasks")
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if code != 0 || len(lines) != 3 ||
+		!strings.HasPrefix(lines[0], "#3  write the report  today 20m  total 20m, running  last ") ||
+		!strings.HasPrefix(lines[1], "#2  review PR  today 0s  total 10m  last "+old.Add(time.Hour).Format("Jan 02")) ||
+		!strings.HasPrefix(lines[2], "#1  plan the week  today 0s  total 10m  last "+old.Format("Jan 02")) {
+		t.Fatalf("tasks: code=%d out=\n%s", code, out)
+	}
+	if code, out, _ := runCLI("tasks", "2"); code != 0 || strings.Count(out, "\n") != 2 || strings.Contains(out, "plan the week") {
+		t.Errorf("tasks 2: code=%d out=\n%s", code, out)
+	}
+	if code, out, errs := runCLI("tasks", "0"); code != 2 || out != "" || !strings.Contains(errs, "invalid count") {
+		t.Errorf("tasks 0: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	code, out, _ = runCLI("show", "#1")
+	if code != 0 || !strings.HasPrefix(out, "#1 plan the week\nToday: 0s   Total: 10m\nWindows:\n  "+old.Format("Jan 02 15:04")+"-"+old.Add(10*time.Minute).Format("15:04")+"  10m (stopped early)\nNotes (0):\n  (none)\n") {
+		t.Errorf("show #1: code=%d out=\n%s", code, out)
+	}
+	code, out, _ = runCLI("show", "3")
+	if code != 0 || !strings.HasPrefix(out, "#3 write the report\nToday: 20m   Total: 20m\nWindows:\n  ") || !strings.Contains(out, "  20m (running)\nNotes (1):\n  [") || !strings.HasSuffix(out, "] first\n"+strings.Repeat(" ", len("  [00:00:00] "))+"second\n") {
+		t.Errorf("show 3: code=%d out=\n%s", code, out)
 	}
 }

@@ -16,15 +16,15 @@ var (
 	ErrNoRunning   = errors.New("no running or timed-up window")
 	ErrNoTask      = errors.New("no task yet")
 	ErrUnknownTask = errors.New("unknown task")
-	// ErrRunning is returned when a new window cannot open because one is still
-	// running. The error is a *RunningError that names the task that holds it.
-	ErrRunning = errors.New("a window is already running")
+	// ErrRunning is returned when Start is asked to resume a task whose window is
+	// already running. The error is a *RunningError that names the task.
+	ErrRunning = errors.New("the task is already running")
 )
 
 type RunningError struct{ Task Task }
 
 func (e *RunningError) Error() string {
-	return fmt.Sprintf("#%d %q is still running", e.Task.ID, e.Task.Name)
+	return fmt.Sprintf("#%d %q is already running", e.Task.ID, e.Task.Name)
 }
 func (e *RunningError) Is(target error) bool { return target == ErrRunning }
 
@@ -38,6 +38,9 @@ type Task struct {
 	Total time.Duration
 	// LastActive is when the task's latest window started.
 	LastActive time.Time
+	// Today is set only by Recent: the length, by the same rule as Total, of the
+	// task's windows that started at or after Recent's since.
+	Today time.Duration
 }
 
 // Window is one timed block of work on a task.
@@ -63,6 +66,15 @@ const (
 	TimeUp
 	Stopped
 )
+
+// Length is the time the window counts toward its task: its planned time, or
+// less when it was stopped before it ran out. It is the rule windowLen applies.
+func (w Window) Length() time.Duration {
+	if w.StoppedAt != nil {
+		return min(w.Planned, w.StoppedAt.Sub(w.StartedAt))
+	}
+	return w.Planned
+}
 
 func (w Window) State(now time.Time) State {
 	switch {
@@ -129,13 +141,15 @@ DROP TABLE old_sessions;
 
 const windowCols = `id, task_id, started_at, ends_at, stopped_at, planned_ns`
 
-// taskSelect needs a WHERE and a GROUP BY t.id. A window's length is its
-// planned time, or less when it was stopped before it ran out.
-const taskSelect = `
-SELECT t.id, t.name,
-	SUM(min(w.planned_ns, coalesce(w.stopped_at - w.started_at, w.planned_ns))),
-	MAX(w.started_at)
-FROM tasks t JOIN windows w ON w.task_id = t.id `
+// windowLen is a window's length: its planned time, or less when it was stopped
+// before it ran out.
+const windowLen = `min(w.planned_ns, coalesce(w.stopped_at - w.started_at, w.planned_ns))`
+
+const taskCols = `t.id, t.name, SUM(` + windowLen + `), MAX(w.started_at)`
+const taskFrom = ` FROM tasks t JOIN windows w ON w.task_id = t.id `
+
+// taskSelect needs a WHERE and a GROUP BY t.id.
+const taskSelect = `SELECT ` + taskCols + taskFrom
 
 var pathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 
@@ -258,21 +272,51 @@ func (s *Store) update(fn func(tx *sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// Start creates a task and opens its first window. A time-up window is closed
-// at its own deadline first, so a new task never needs a manual stop. A running
-// window still blocks it.
-func (s *Store) Start(name string, d time.Duration, now time.Time) (t Task, w Window, err error) {
+// Switched is the running window that Start stopped to make room for its own.
+// Task.Total already counts the stop.
+type Switched struct {
+	Task   Task
+	Window Window
+}
+
+// Start opens a window of d at now on the task with taskID, or on a new task
+// named name when taskID is nil. A time-up window is closed at its own deadline
+// first. A window still running on another task is stopped at now and returned as
+// switched, all in the one transaction, so switching leaves one window open
+// whichever way it fails. Resuming the task whose window is running is refused
+// with a *RunningError and changes nothing.
+func (s *Store) Start(name string, taskID *int64, d time.Duration, now time.Time) (t Task, w Window, switched *Switched, err error) {
 	err = s.update(func(tx *sql.Tx) error {
-		if err := freeSlot(tx, now); err != nil {
-			return err
+		if taskID != nil {
+			if _, err := task(tx, *taskID); err != nil {
+				return err
+			}
 		}
-		res, err := tx.Exec(`INSERT INTO tasks(name) VALUES (?)`, name)
+		closed, ok, err := closeOpen(tx, now)
 		if err != nil {
 			return err
 		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return err
+		if ok && closed.EndsAt.After(now) { // it was running, not timed up
+			ct, err := task(tx, closed.TaskID)
+			if err != nil {
+				return err
+			}
+			if taskID != nil && closed.TaskID == *taskID {
+				return &RunningError{Task: ct} // the rollback undoes the stop
+			}
+			switched = &Switched{Task: ct, Window: closed}
+		}
+		var id int64
+		if taskID != nil {
+			id = *taskID
+		} else {
+			res, err := tx.Exec(`INSERT INTO tasks(name) VALUES (?)`, name)
+			if err != nil {
+				return err
+			}
+			if id, err = res.LastInsertId(); err != nil {
+				return err
+			}
 		}
 		if w, err = insertWindow(tx, id, d, now); err != nil {
 			return err
@@ -280,41 +324,29 @@ func (s *Store) Start(name string, d time.Duration, now time.Time) (t Task, w Wi
 		t, err = task(tx, id)
 		return err
 	})
-	return t, w, err
+	return t, w, switched, err
 }
 
-// Extend adds d of time to the task with taskID, or to the current task when
-// taskID is nil. If that task holds the open window, the window's deadline moves
-// d later: before time-up it adds to the existing end, after time-up it counts
-// from now. Otherwise a new window opens for the task, which first closes a
-// time-up window and is refused while another window is still running.
-func (s *Store) Extend(d time.Duration, now time.Time, taskID *int64) (t Task, w Window, err error) {
+// Extend adds d of time to the current task. If its window is running, the
+// window's deadline moves d later. Otherwise a new window opens for the task at
+// now, after closing a time-up window at its own deadline.
+func (s *Store) Extend(d time.Duration, now time.Time) (t Task, w Window, err error) {
 	err = s.update(func(tx *sql.Tx) error {
 		cur, err := currentWindow(tx)
-		if err != nil && !errors.Is(err, ErrNoTask) {
+		if err != nil {
 			return err
 		}
-		target := cur.TaskID
-		switch {
-		case taskID != nil:
-			target = *taskID
-		case err != nil:
-			return err
-		}
-		if _, err := task(tx, target); err != nil {
-			return err
-		}
-		if cur.TaskID == target && cur.StoppedAt == nil && cur.EndsAt.After(now) {
+		if cur.State(now) == Running {
 			w, err = scanWindow(tx.QueryRow(
 				`UPDATE windows SET ends_at = ends_at + ?, planned_ns = planned_ns + ? WHERE id = ? RETURNING `+windowCols,
 				int64(d), int64(d), cur.ID))
-		} else if err = freeSlot(tx, now); err == nil {
-			w, err = insertWindow(tx, target, d, now)
+		} else if _, _, err = closeOpen(tx, now); err == nil {
+			w, err = insertWindow(tx, cur.TaskID, d, now)
 		}
 		if err != nil {
 			return err
 		}
-		t, err = task(tx, target)
+		t, err = task(tx, cur.TaskID)
 		return err
 	})
 	return t, w, err
@@ -339,26 +371,15 @@ func (s *Store) Stop(now time.Time) (t Task, w Window, err error) {
 	return t, w, err
 }
 
-// freeSlot makes room for a new window: it closes a time-up window at its own
-// deadline and reports ErrRunning if a window is still running.
-func freeSlot(tx *sql.Tx, now time.Time) error {
-	if _, err := tx.Exec(
-		`UPDATE windows SET stopped_at = ends_at WHERE stopped_at IS NULL AND ends_at <= ?`, now.UnixNano()); err != nil {
-		return err
-	}
-	var id int64
-	err := tx.QueryRow(`SELECT task_id FROM windows WHERE stopped_at IS NULL`).Scan(&id)
+// closeOpen closes the open window, if there is one, at now, or at its deadline
+// when that has passed. ok reports whether there was one.
+func closeOpen(tx *sql.Tx, now time.Time) (w Window, ok bool, err error) {
+	w, err = scanWindow(tx.QueryRow(
+		`UPDATE windows SET stopped_at = min(ends_at, ?) WHERE stopped_at IS NULL RETURNING `+windowCols, now.UnixNano()))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return Window{}, false, nil
 	}
-	if err != nil {
-		return err
-	}
-	t, err := task(tx, id)
-	if err != nil {
-		return err
-	}
-	return &RunningError{Task: t}
+	return w, err == nil, err
 }
 
 func insertWindow(tx *sql.Tx, taskID int64, d time.Duration, now time.Time) (Window, error) {
@@ -368,7 +389,7 @@ func insertWindow(tx *sql.Tx, taskID int64, d time.Duration, now time.Time) (Win
 }
 
 // Current returns the most recent window and its task. The task is the one
-// notes go to and the default for Extend.
+// notes go to and the one Extend adds to.
 func (s *Store) Current() (Task, Window, error) {
 	w, err := currentWindow(s.db)
 	if err != nil {
@@ -392,6 +413,25 @@ func (s *Store) Window(id int64) (Window, error) {
 		return Window{}, fmt.Errorf("window %d: %w", id, err)
 	}
 	return w, nil
+}
+
+// Windows returns the task's windows in start order.
+func (s *Store) Windows(taskID int64) ([]Window, error) {
+	rows, err := s.db.Query(
+		`SELECT `+windowCols+` FROM windows WHERE task_id = ? ORDER BY started_at, id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Window
+	for rows.Next() {
+		w, err := scanWindow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Task(id int64) (Task, error) { return task(s.db, id) }
@@ -421,6 +461,29 @@ func (s *Store) TasksSince(t time.Time) ([]Task, error) {
 		if err != nil {
 			return nil, err
 		}
+		out = append(out, task)
+	}
+	return out, rows.Err()
+}
+
+// Recent returns up to n tasks, most recently active first, with Today set from
+// the windows that started at or after since.
+func (s *Store) Recent(n int, since time.Time) ([]Task, error) {
+	rows, err := s.db.Query(
+		`SELECT `+taskCols+`, SUM(CASE WHEN w.started_at >= ? THEN `+windowLen+` ELSE 0 END)`+taskFrom+`
+		 GROUP BY t.id ORDER BY MAX(w.started_at) DESC, t.id DESC LIMIT ?`, since.UnixNano(), n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		var today int64
+		task, err := scanTask(rows, &today)
+		if err != nil {
+			return nil, err
+		}
+		task.Today = time.Duration(today)
 		out = append(out, task)
 	}
 	return out, rows.Err()
@@ -470,10 +533,11 @@ func (s *Store) Notes(taskID int64) ([]Note, error) {
 // scanner is the Scan method shared by *sql.Row and *sql.Rows.
 type scanner interface{ Scan(dest ...any) error }
 
-func scanTask(row scanner) (Task, error) {
+// scanTask reads the taskCols columns, then any extra columns into more.
+func scanTask(row scanner, more ...any) (Task, error) {
 	var t Task
 	var total, last int64
-	if err := row.Scan(&t.ID, &t.Name, &total, &last); err != nil {
+	if err := row.Scan(append([]any{&t.ID, &t.Name, &total, &last}, more...)...); err != nil {
 		return Task{}, err
 	}
 	t.Total = time.Duration(total)
