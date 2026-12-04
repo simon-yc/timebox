@@ -1036,3 +1036,18 @@ func TestRunTasksAndShow(t *testing.T) {
 		t.Errorf("show 3: code=%d out=\n%s", code, out)
 	}
 }
+
+func TestNoteAndNameControlCharactersCannotForgeOutput(t *testing.T) {
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
+	n := store.Note{CreatedAt: at, Body: "a\f[08:00:00] b\v[08:00:01] c d\x1b[1G#9 fake"}
+	want := "  [09:00:00] a\n" +
+		"             [08:00:00] b\n" +
+		"             [08:00:01] c\n" +
+		"             d\\x1b[1G#9 fake\n"
+	if got := noteLine("  ", n); got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+	if got := oneLine("name\x1b[2J\tx"); got != `name\x1b[2J x` {
+		t.Errorf("oneLine = %q", got)
+	}
+}

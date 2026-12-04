@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -376,7 +377,7 @@ func midnight(now time.Time) time.Time {
 
 // oneLine collapses all whitespace runs to single spaces, so a name cannot
 // carry a newline that would pass for a new log row.
-func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+func oneLine(s string) string { return escapeControls(strings.Join(strings.Fields(s), " ")) }
 
 func dbPath() (string, error) {
 	if p, ok := os.LookupEnv("TIMEBOX_GO_DB"); ok {
@@ -554,12 +555,36 @@ func writeNotes(b *strings.Builder, notes []store.Note) {
 }
 
 // noteLine renders a note as "<indent>[HH:MM:SS] body". Continuation lines of a
-// multi-line body are indented under the first line's text, so a note can never
-// look like a new entry. A bare \r would redraw the line, so it breaks one too.
+// multi-line body are indented under the first line's text, and any other
+// control character is shown escaped, so a note can never look like a new entry
+// or move the cursor. Every character a terminal or reader takes as a line
+// break, a bare \r included, breaks one here.
 func noteLine(indent string, n store.Note) string {
 	prefix := fmt.Sprintf("%s[%s] ", indent, n.CreatedAt.Local().Format(timeFmt))
 	pad := "\n" + strings.Repeat(" ", len(prefix))
-	return prefix + strings.NewReplacer("\r\n", pad, "\r", pad, "\n", pad).Replace(n.Body) + "\n"
+	body := strings.NewReplacer("\r\n", "\n", "\r", "\n", "\v", "\n", "\f", "\n", "\u0085", "\n", "\u2028", "\n", "\u2029", "\n").Replace(n.Body)
+	lines := strings.Split(body, "\n")
+	for i, l := range lines {
+		lines[i] = escapeControls(l)
+	}
+	return prefix + strings.Join(lines, pad) + "\n"
+}
+
+// escapeControls shows each control character other than tab as \xNN or \uNNNN.
+func escapeControls(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\t' {
+			if r < 0x100 {
+				fmt.Fprintf(&b, "\\x%02x", r)
+			} else {
+				fmt.Fprintf(&b, "\\u%04x", r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // formatDuration renders d compactly: 25m, 1h30m, 1m30s.

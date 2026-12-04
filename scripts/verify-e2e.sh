@@ -38,8 +38,8 @@ echo "\$ sqlite3 \$TIMEBOX_GO_DB \"$Q\""
 ROWS=$(sqlite3 "$TIMEBOX_GO_DB" "$Q")
 echo "$ROWS"; echo
 [ "$ROWS" = $'1|Write the report|1|1|first update\n1|Write the report|1|2|second update' ] || fail "unexpected rows"
-[ "$(sqlite3 "$TIMEBOX_GO_DB" "PRAGMA user_version;")" = 2 ] || fail "database is not schema version 2"
-[ ! -e "$TIMEBOX_GO_DB.pre-v2.bak" ] || fail "a fresh database wrote an upgrade backup"
+[ "$(sqlite3 "$TIMEBOX_GO_DB" "PRAGMA user_version;")" = 3 ] || fail "database is not schema version 3"
+[ -z "$(ls "$TIMEBOX_GO_DB".pre-v* 2>/dev/null)" ] || fail "a fresh database wrote an upgrade backup"
 
 echo "== 3. closing the timer pane keeps the task and its notes"
 "$TB" start 10m "Second block" >"$WORK/timer2.log" 2>&1 &

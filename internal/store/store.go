@@ -109,7 +109,7 @@ type Option func(*Store)
 // WithClock replaces time.Now as the store's clock.
 func WithClock(now func() time.Time) Option { return func(s *Store) { s.now = now } }
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 const schema = `
 CREATE TABLE tasks (
@@ -160,6 +160,18 @@ DROP TABLE old_sessions;
 // so extending it after time-up leaves no idle gap in the window's length.
 const plannedV1 = `CASE WHEN stopped_at < ends_at THEN max(0, planned_ns - (ends_at - stopped_at)) ELSE planned_ns END`
 
+// repairWindows makes every window obey the rules its length assumes: it never
+// stops before it starts, and its length ends where it ends, with no idle gap
+// inside. A version 1 session extended after time-up kept its first block and
+// the gap in one row, and builds before version 3 wrote a stopped_at before
+// started_at when the clock stepped back. Such a window keeps its length and
+// end, and its start moves up to meet them, so the time sits in its last block.
+const repairWindows = `
+UPDATE windows SET stopped_at = started_at WHERE stopped_at < started_at;
+UPDATE windows SET started_at = coalesce(min(stopped_at, ends_at), ends_at) - planned_ns
+	WHERE coalesce(min(stopped_at, ends_at), ends_at) - started_at > planned_ns;
+`
+
 const windowCols = `id, task_id, started_at, ends_at, stopped_at, planned_ns`
 
 // windowLen is a window's length: its planned time, or less when it was stopped
@@ -178,7 +190,7 @@ var pathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 // schema. _txlock=immediate makes every transaction take the write lock up
 // front, so a read inside one never has to upgrade it and fail with BUSY.
 func Open(path string, opts ...Option) (*Store, error) {
-	dsn := "file:" + pathEscaper.Replace(path) +
+	dsn := "file:" + pathEscaper.Replace(filepath.Clean(path)) +
 		"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -232,13 +244,13 @@ func migrate(db *sql.DB, path string) error {
 	if err != nil {
 		return err
 	}
-	upgrade := false
+	backupTag := ""
 	switch {
-	case tasks && windows: // current tables with a lost version, as after a restore: only stamp it
+	case tasks && windows: // current tables with a lost version, as after a restore
 	case !old:
 		_, err = tx.Exec(schema)
 	default:
-		upgrade = true
+		backupTag = "pre-v2"
 		var planned int
 		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'planned_ns'`).Scan(&planned); err != nil {
 			return err
@@ -252,15 +264,36 @@ func migrate(db *sql.DB, path string) error {
 	if err != nil {
 		return err
 	}
+	repaired, err := repair(tx)
+	if err != nil {
+		return err
+	}
+	if repaired && backupTag == "" {
+		backupTag = "pre-v3"
+	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return err
 	}
-	if upgrade {
-		if err := backup(db, path); err != nil {
+	if backupTag != "" {
+		if err := backup(db, path, backupTag); err != nil {
 			return fmt.Errorf("back up before upgrade: %w", err)
 		}
 	}
 	return tx.Commit()
+}
+
+// repair runs repairWindows and reports whether it changed a row.
+func repair(tx *sql.Tx) (bool, error) {
+	var before int
+	if err := tx.QueryRow(`SELECT total_changes()`).Scan(&before); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(repairWindows); err != nil {
+		return false, err
+	}
+	var after int
+	err := tx.QueryRow(`SELECT total_changes()`).Scan(&after)
+	return after > before, err
 }
 
 func userVersion(q runner) (v int, err error) {
@@ -273,16 +306,16 @@ func hasTable(q runner, name string) (has bool, err error) {
 	return has, err
 }
 
-// backup writes a full copy of the database next to it as <path>.pre-v2.bak, or
-// as <path>.pre-v2.<unix-seconds>.bak when that name is taken, or with -2, -3,
+// backup writes a full copy of the database next to it as <path>.<tag>.bak, or
+// as <path>.<tag>.<unix-seconds>.bak when that name is taken, or with -2, -3,
 // ... after the seconds, so it never overwrites a backup and a taken name never
 // fails it. The copy is made under a temporary name and linked into place, so a
 // crash never leaves a half-written backup behind. Temporary files that an
 // earlier crash left are removed first, which is safe because the caller holds
 // the write lock that every migration needs. db must be a different connection
 // from the caller's transaction: it still sees the data from before it.
-func backup(db *sql.DB, path string) error {
-	tmpPrefix := filepath.Base(path) + ".pre-v2.bak.tmp"
+func backup(db *sql.DB, path, tag string) error {
+	tmpPrefix := filepath.Base(path) + "." + tag + ".bak.tmp"
 	dir := filepath.Dir(path)
 	left, err := os.ReadDir(dir)
 	if err != nil {
@@ -306,12 +339,12 @@ func backup(db *sql.DB, path string) error {
 	}
 	unix := time.Now().Unix()
 	for i := 0; ; i++ {
-		dst := path + ".pre-v2.bak"
+		dst := path + "." + tag + ".bak"
 		switch {
 		case i == 1:
-			dst = fmt.Sprintf("%s.pre-v2.%d.bak", path, unix)
+			dst = fmt.Sprintf("%s.%s.%d.bak", path, tag, unix)
 		case i > 1:
-			dst = fmt.Sprintf("%s.pre-v2.%d-%d.bak", path, unix, i)
+			dst = fmt.Sprintf("%s.%s.%d-%d.bak", path, tag, unix, i)
 		}
 		if err := os.Link(f.Name(), dst); !errors.Is(err, os.ErrExist) {
 			return err

@@ -1096,7 +1096,7 @@ func TestBackupNamesNeverCollide(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "timebox.db")
 	s := open(t, path)
 	for range 4 {
-		if err := backup(s.db, path); err != nil {
+		if err := backup(s.db, path, "pre-v2"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1130,5 +1130,98 @@ func TestTasksSinceWorked(t *testing.T) {
 	}
 	if got, _ := s.TasksSince(now.Add(-15*time.Minute), now); len(got) != 1 || got[0].Name != "B" || got[0].Worked != 15*time.Minute {
 		t.Errorf("last 15m = %+v; want only B with 15m", got)
+	}
+}
+
+// TestMigrationRemovesTheIdleGapOfAnOpenExtendedSession upgrades a version 1
+// session that was extended after time-up and is still running: 15m from 09:00,
+// then extended at 09:45 by 15m, so it ends at 10:00 with 30m planned.
+func TestMigrationRemovesTheIdleGapOfAnOpenExtendedSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	seedV1(t, path, true)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(m int) int64 { return t0.Add(time.Duration(m) * time.Minute).UnixNano() }
+	_, err = raw.Exec(`UPDATE sessions SET stopped_at = ends_at WHERE stopped_at IS NULL`)
+	if err == nil {
+		_, err = raw.Exec(`INSERT INTO sessions(id, name, started_at, ends_at, stopped_at, planned_ns) VALUES (9, 'gap', ?, ?, NULL, ?)`,
+			at(1000), at(1060), int64(30*time.Minute))
+	}
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := openAt(t, path, &clock{})
+	now := t0.Add(1050 * time.Minute)
+	got, err := s.TasksSince(now.Add(-10*time.Minute), now)
+	if err != nil || len(got) != 1 || got[0].ID != 9 || got[0].Worked != 10*time.Minute {
+		t.Errorf("log 10m at T+50m = %+v, %v; want task 9 with 10m worked", got, err)
+	}
+	if _, _, err := s.at(now).Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if task, _ := s.Task(9); task.Total != 20*time.Minute {
+		t.Errorf("total after stopping at T+50m = %v, want 20m (15m + 5m)", task.Total)
+	}
+}
+
+// TestUpgradeToV3RepairsBadWindows opens a version 2 database holding a
+// negative window and a window with an idle gap, as earlier builds could leave.
+func TestUpgradeToV3RepairsBadWindows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	copyV2(t, path, 2)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(m int) int64 { return t0.Add(time.Duration(m) * time.Minute).UnixNano() }
+	_, err = raw.Exec(`INSERT INTO windows(task_id, started_at, ends_at, stopped_at, planned_ns) VALUES
+		(1, ?, ?, ?, ?), (1, ?, ?, ?, ?)`,
+		at(100), at(125), at(85), int64(25*time.Minute),
+		at(200), at(260), at(260), int64(30*time.Minute))
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, path)
+	if task, err := s.Task(1); err != nil || task.Total != 35*time.Minute {
+		t.Errorf("total = %v, %v; want 35m (5m + 0s + 30m)", task.Total, err)
+	}
+	ws, _ := s.Windows(1)
+	if len(ws) != 3 || ws[1].Length() != 0 || !ws[2].StartedAt.Equal(t0.Add(230*time.Minute)) {
+		t.Errorf("windows = %+v; want the negative one at 0s and the gapped one starting at 12:50", ws)
+	}
+	if n := rawCount(t, path, `PRAGMA user_version`); n != schemaVersion {
+		t.Errorf("user_version = %d, want %d", n, schemaVersion)
+	}
+	if n := rawCount(t, path+".pre-v3.bak", `SELECT count(*) FROM windows WHERE stopped_at < started_at`); n != 1 {
+		t.Errorf("backup holds %d negative windows, want the 1 from before the repair", n)
+	}
+}
+
+func TestUpgradeToV3WithNothingToRepairWritesNoBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timebox.db")
+	copyV2(t, path, 2)
+	if task, err := open(t, path).Task(1); err != nil || task.Total != 5*time.Minute {
+		t.Errorf("task 1 = %+v, %v", task, err)
+	}
+	if baks, _ := filepath.Glob(path + ".pre-v*"); len(baks) != 0 {
+		t.Errorf("backups written: %v", baks)
+	}
+	if n := rawCount(t, path, `PRAGMA user_version`); n != schemaVersion {
+		t.Errorf("user_version = %d, want %d", n, schemaVersion)
+	}
+}
+
+func TestOpenPathWithLeadingDoubleSlash(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, "/"+filepath.Join(dir, "timebox.db"))
+	if _, _, _, err := s.Start("x", nil, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "timebox.db")); err != nil {
+		t.Errorf("database not at the cleaned path: %v", err)
 	}
 }
