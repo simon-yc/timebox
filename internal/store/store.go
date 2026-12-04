@@ -41,6 +41,9 @@ type Task struct {
 	// Today is set only by Recent: the length, by the same rule as Total, of the
 	// task's windows that started at or after Recent's since.
 	Today time.Duration
+	// Worked is set only by TasksSince: the part of the task's windows that
+	// falls between its since and now.
+	Worked time.Duration
 }
 
 // Window is one timed block of work on a task.
@@ -507,23 +510,28 @@ func task(q runner, id int64) (Task, error) {
 	return t, err
 }
 
-// TasksSince returns every task with a window that started at or after t, most
-// recently active first. Totals cover all of a task's windows, not only those
-// since t.
-func (s *Store) TasksSince(t time.Time) ([]Task, error) {
+// TasksSince returns every task with a window that overlaps since..now, most
+// recently active first. Worked is the time inside since..now: each window
+// counts from its start to the end of its length, clipped to that span, so a
+// running window counts only what has elapsed. Total covers all windows.
+func (s *Store) TasksSince(since, now time.Time) ([]Task, error) {
+	const end = `(w.started_at + ` + windowLen + `)`
 	rows, err := s.db.Query(
-		taskSelect+`WHERE t.id IN (SELECT task_id FROM windows WHERE started_at >= ?)
-		 GROUP BY t.id ORDER BY MAX(w.started_at) DESC, t.id DESC`, t.UnixNano())
+		`SELECT `+taskCols+`, SUM(max(0, min(`+end+`, ?2) - max(w.started_at, ?1)))`+taskFrom+`
+		 GROUP BY t.id HAVING MAX(`+end+` > ?1 OR w.started_at >= ?1)
+		 ORDER BY MAX(w.started_at) DESC, t.id DESC`, since.UnixNano(), now.UnixNano())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Task
 	for rows.Next() {
-		task, err := scanTask(rows)
+		var worked int64
+		task, err := scanTask(rows, &worked)
 		if err != nil {
 			return nil, err
 		}
+		task.Worked = time.Duration(worked)
 		out = append(out, task)
 	}
 	return out, rows.Err()

@@ -58,7 +58,7 @@ echo "== 4. log lists tasks with ids, most recently active first, notes in save 
 LOG=$("$TB" log)
 echo "\$ timebox log"; echo "$LOG"; echo
 [ "$(echo "$LOG" | grep -c '^#[0-9]')" = 2 ] || fail "expected 2 tasks in log"
-echo "$LOG" | grep '^#' | head -1 | grep -Eq '^#2  Second block  [0-9]+s total  last [0-9:]+$' || fail "log not most recent first"
+echo "$LOG" | grep '^#' | head -1 | grep -Eq '^#2  Second block  [0-9]+s in last 24h \(total [0-9]+s\)  last [0-9:]+$' || fail "log not most recent first"
 echo "$LOG" | grep -A2 '^#1  Write the report' | tail -2 | sed 's/.*] //' | paste -sd, - | grep -qx 'first update,second update' || fail "log notes out of order"
 "$TB" log 1m0x >/dev/null 2>&1 && fail "bad window accepted"
 
@@ -82,7 +82,7 @@ echo "$STATUS" | grep -qx 'Task: #3 Extend me' || fail "status does not show the
 echo "$STATUS" | grep -qx 'Total: 15m, running' || fail "status does not show Total: 15m, running"
 LOG=$("$TB" log)
 echo "\$ timebox log"; echo "$LOG"; echo
-echo "$LOG" | grep -Eq '^#3  Extend me  15m total, running  last ' || fail "log does not show 15m total, running"
+echo "$LOG" | grep -Eq '^#3  Extend me  [0-9]+s in last 24h \(total 15m\), running  last ' || fail "log does not show elapsed time and 15m total, running"
 run "$TB" stop
 wait_exit "$EXT" || fail "extend timer exited non-zero after stop"
 EXT=

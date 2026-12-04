@@ -32,7 +32,7 @@ const usage = `Usage:
   timebox stop                         stop the running timer early
   timebox tasks [n]                    list the n (default 10) most recent tasks with today's and total time
   timebox show <id>                    show a task's windows and notes
-  timebox log [window]                 show tasks worked on in the last 24h (or 3d, 36h, ...) with total time and notes
+  timebox log [window]                 time worked per task in the last 24h (or 1h, 3d, ...), plus totals and notes
 
 Starting a task while a timer runs stops that timer first.
 `
@@ -223,14 +223,21 @@ func dispatch(cmd string, req request, st *store.Store, in io.Reader, stdout, st
 
 	case "log":
 		now := time.Now()
-		tasks, err := st.TasksSince(now.Add(-req.d))
+		since := now.Add(-req.d)
+		tasks, err := st.TasksSince(since, now)
 		if err != nil {
 			return 1, err
 		}
 		notes := make(map[int64][]store.Note, len(tasks))
 		for _, t := range tasks {
-			if notes[t.ID], err = st.Notes(t.ID); err != nil {
+			all, err := st.Notes(t.ID)
+			if err != nil {
 				return 1, err
+			}
+			for _, n := range all {
+				if !n.CreatedAt.Before(since) {
+					notes[t.ID] = append(notes[t.ID], n)
+				}
 			}
 		}
 		fmt.Fprint(stdout, renderLog(tasks, notes, req.text, now, runningTask(st, now)))
@@ -568,7 +575,8 @@ func formatDuration(d time.Duration) string {
 }
 
 // renderLog prints tasks (most recently active first, as the store returns
-// them), each followed by all of its notes. running is the id of the task whose
+// them) with the time worked in the window and the all-time total, each
+// followed by its notes from the window. running is the id of the task whose
 // window is running, or 0.
 func renderLog(tasks []store.Task, notes map[int64][]store.Note, window string, now time.Time, running int64) string {
 	if len(tasks) == 0 {
@@ -580,7 +588,8 @@ func renderLog(tasks []store.Task, notes map[int64][]store.Note, window string, 
 		if t.ID == running {
 			state = ", running"
 		}
-		fmt.Fprintf(&b, "#%d  %s  %s total%s  last %s\n", t.ID, t.Name, formatDuration(t.Total), state, lastLabel(t.LastActive, now))
+		fmt.Fprintf(&b, "#%d  %s  %s in last %s (total %s)%s  last %s\n",
+			t.ID, t.Name, formatDuration(t.Worked), window, formatDuration(t.Total), state, lastLabel(t.LastActive, now))
 		ns := notes[t.ID]
 		if len(ns) == 0 {
 			b.WriteString("    (no notes)\n")

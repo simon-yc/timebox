@@ -26,6 +26,9 @@ func open(t *testing.T, path string, opts ...Option) *Store {
 
 var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)
 
+// farFuture is a now after every window in a test, so TasksSince clips nothing.
+var farFuture = t0.Add(1000 * time.Hour)
+
 // clock is a store clock the tests set, so windows can sit anywhere in time.
 type clock struct{ t time.Time }
 
@@ -138,7 +141,7 @@ func TestLifecycleErrors(t *testing.T) {
 	if _, _, _, err := s.at(now).Start("", ptr(1), time.Hour); !errors.Is(err, ErrUnknownTask) {
 		t.Errorf("Start of unknown task: err = %v, want ErrUnknownTask", err)
 	}
-	if tasks, _ := s.TasksSince(time.Time{}); len(tasks) != 0 {
+	if tasks, _ := s.TasksSince(time.Time{}, farFuture); len(tasks) != 0 {
 		t.Errorf("a refused Start left %d tasks, want 0", len(tasks))
 	}
 }
@@ -151,7 +154,7 @@ func TestRejectsEmptyInput(t *testing.T) {
 	if _, _, _, err := s.at(now).Start("", nil, time.Hour); err == nil {
 		t.Error("Start with empty name succeeded")
 	}
-	if tasks, _ := s.TasksSince(time.Time{}); len(tasks) != 0 {
+	if tasks, _ := s.TasksSince(time.Time{}, farFuture); len(tasks) != 0 {
 		t.Errorf("a refused Start left tasks: %+v", tasks)
 	}
 	if _, _, _, err := s.at(now).Start("ok", nil, time.Hour); err != nil {
@@ -241,7 +244,7 @@ func TestConcurrentStartsLeaveOneOpenWindow(t *testing.T) {
 			t.Errorf("Start: %v", err)
 		}
 	}
-	if tasks, _ := handles[0].TasksSince(time.Time{}); len(tasks) != len(handles) {
+	if tasks, _ := handles[0].TasksSince(time.Time{}, farFuture); len(tasks) != len(handles) {
 		t.Errorf("%d tasks, want %d", len(tasks), len(handles))
 	}
 	if n := rawCount(t, path, `SELECT count(*) FROM windows WHERE stopped_at IS NULL`); n != 1 {
@@ -428,7 +431,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	if cur, w, _ := s.Current(); cur.ID != a.ID || w.ID != aw2.ID || w.StoppedAt != nil {
 		t.Errorf("a refused Start changed the running window: %+v %+v", cur, w)
 	}
-	if tasks, _ := s.TasksSince(t0); len(tasks) != 2 {
+	if tasks, _ := s.TasksSince(t0, farFuture); len(tasks) != 2 {
 		t.Errorf("a refused Start left %d tasks, want 2", len(tasks))
 	}
 
@@ -451,7 +454,7 @@ func TestStartSwitchesAndResumes(t *testing.T) {
 	if notes, _ := s.Notes(b.ID); len(notes) != 0 {
 		t.Errorf("B notes = %+v, want none", notes)
 	}
-	if tasks, err := s.TasksSince(t0); err != nil || len(tasks) != 2 || tasks[0].ID != a.ID || tasks[1].ID != b.ID {
+	if tasks, err := s.TasksSince(t0, farFuture); err != nil || len(tasks) != 2 || tasks[0].ID != a.ID || tasks[1].ID != b.ID {
 		t.Errorf("TasksSince = %+v, %v; want A then B", tasks, err)
 	}
 }
@@ -566,7 +569,7 @@ func TestTasksSince(t *testing.T) {
 		{"late", t0.Add(2 * time.Hour), true},
 		{"tie-a", t0, true},
 		{"tie-b", t0, true},
-		{"too old", t0.Add(-time.Nanosecond), true},
+		{"too old", t0.Add(-time.Hour), true},
 		{"active", t0.Add(3 * time.Hour), false},
 	} {
 		task, _, _, err := s.at(in.at).Start(in.name, nil, 25*time.Minute)
@@ -581,7 +584,7 @@ func TestTasksSince(t *testing.T) {
 		}
 	}
 
-	got, err := s.TasksSince(t0)
+	got, err := s.TasksSince(t0, farFuture)
 	if err != nil {
 		t.Fatalf("TasksSince: %v", err)
 	}
@@ -602,12 +605,12 @@ func TestTasksSince(t *testing.T) {
 	if _, _, _, err := s.at(t0.Add(5*time.Hour)).Start("", ptr(ids["too old"]), 10*time.Minute); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	got, _ = s.TasksSince(t0)
-	if len(got) != 5 || got[0].Name != "too old" || got[0].Total != time.Minute+10*time.Minute {
+	got, _ = s.TasksSince(t0, farFuture)
+	if len(got) != 5 || got[0].Name != "too old" || got[0].Total != 11*time.Minute || got[0].Worked != 10*time.Minute {
 		t.Errorf("after switching back: %+v", got)
 	}
 
-	none, err := s.TasksSince(t0.Add(24 * time.Hour))
+	none, err := s.TasksSince(t0.Add(24*time.Hour), farFuture)
 	if err != nil || len(none) != 0 {
 		t.Errorf("TasksSince(future) = %+v, %v; want empty", none, err)
 	}
@@ -729,7 +732,7 @@ func wantMigrated(t *testing.T, s *Store, oneTotal time.Duration) {
 	if cur, w, err := s.Current(); err != nil || cur.ID != 4 || w.ID != 4 {
 		t.Errorf("Current = %+v %+v, %v; want task 4", cur, w, err)
 	}
-	if tasks, err := s.TasksSince(t0); err != nil || len(tasks) != 3 || tasks[0].ID != 4 || tasks[1].ID != 2 || tasks[2].ID != 1 {
+	if tasks, err := s.TasksSince(t0, farFuture); err != nil || len(tasks) != 3 || tasks[0].ID != 4 || tasks[1].ID != 2 || tasks[2].ID != 1 {
 		t.Errorf("TasksSince = %+v, %v; want 4, 2, 1", tasks, err)
 	}
 }
@@ -1100,5 +1103,32 @@ func TestBackupNamesNeverCollide(t *testing.T) {
 	baks, _ := filepath.Glob(path + ".pre-v2*.bak")
 	if _, err := os.Stat(path + ".pre-v2.bak"); err != nil || len(baks) != 4 {
 		t.Errorf("backups = %v (%v), want .pre-v2.bak and 3 more", baks, err)
+	}
+}
+
+// TestTasksSinceWorked shows Worked counts only the part of each window inside
+// since..now: a window that began before since and a running window are clipped.
+func TestTasksSinceWorked(t *testing.T) {
+	s := tempStore(t)
+	// A: 09:00-09:40 stopped. B: 09:40, 30m planned, still running.
+	if _, _, _, err := s.at(t0).Start("A", nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.at(t0.Add(40*time.Minute)).Start("B", nil, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	now := t0.Add(time.Hour) // 10:00
+	got, err := s.TasksSince(now.Add(-30*time.Minute), now)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("TasksSince = %+v, %v; want B and A", got, err)
+	}
+	if got[0].Name != "B" || got[0].Worked != 20*time.Minute || got[0].Total != 30*time.Minute {
+		t.Errorf("B = %+v; want 20m worked of 30m total", got[0])
+	}
+	if got[1].Name != "A" || got[1].Worked != 10*time.Minute || got[1].Total != 40*time.Minute {
+		t.Errorf("A = %+v; want 10m worked of 40m total", got[1])
+	}
+	if got, _ := s.TasksSince(now.Add(-15*time.Minute), now); len(got) != 1 || got[0].Name != "B" || got[0].Worked != 15*time.Minute {
+		t.Errorf("last 15m = %+v; want only B with 15m", got)
 	}
 }

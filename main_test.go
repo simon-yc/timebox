@@ -270,9 +270,9 @@ func TestRenderLog(t *testing.T) {
 	}
 	now := at(time.December, 1, 17, 50, 0)
 	tasks := []store.Task{
-		{ID: 4, Name: "running thing", Total: 25 * time.Minute, LastActive: at(time.December, 1, 17, 45, 0)},
-		{ID: 2, Name: "write the design doc", Total: 70 * time.Minute, LastActive: at(time.December, 1, 14, 20, 0)},
-		{ID: 1, Name: "plan the week", Total: 90 * time.Minute, LastActive: at(time.November, 30, 9, 0, 0)},
+		{ID: 4, Name: "running thing", Total: 25 * time.Minute, Worked: 5 * time.Minute, LastActive: at(time.December, 1, 17, 45, 0)},
+		{ID: 2, Name: "write the design doc", Total: 70 * time.Minute, Worked: 40 * time.Minute, LastActive: at(time.December, 1, 14, 20, 0)},
+		{ID: 1, Name: "plan the week", Total: 90 * time.Minute, Worked: 90 * time.Minute, LastActive: at(time.November, 30, 9, 0, 0)},
 	}
 	notes := map[int64][]store.Note{
 		2: {
@@ -280,18 +280,18 @@ func TestRenderLog(t *testing.T) {
 			{Body: "fixed it", CreatedAt: at(time.December, 1, 14, 21, 40)},
 		},
 	}
-	want := "#4  running thing  25m total, running  last 17:45\n" +
+	want := "#4  running thing  5m in last 3d (total 25m), running  last 17:45\n" +
 		"    (no notes)\n" +
-		"#2  write the design doc  1h10m total  last 14:20\n" +
+		"#2  write the design doc  40m in last 3d (total 1h10m)  last 14:20\n" +
 		"    [17:15:02] found the flaky test\n" +
 		"    [14:21:40] fixed it\n" +
-		"#1  plan the week  1h30m total  last Nov 30 09:00\n" +
+		"#1  plan the week  1h30m in last 3d (total 1h30m)  last Nov 30 09:00\n" +
 		"    (no notes)\n"
 	if got := renderLog(tasks, notes, "3d", now, 4); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 	// Without a running window nothing is labelled running.
-	if got := renderLog(tasks[:1], nil, "3d", now, 0); got != "#4  running thing  25m total  last 17:45\n    (no notes)\n" {
+	if got := renderLog(tasks[:1], nil, "3d", now, 0); got != "#4  running thing  5m in last 3d (total 25m)  last 17:45\n    (no notes)\n" {
 		t.Errorf("got:\n%s", got)
 	}
 
@@ -598,12 +598,12 @@ func TestRunAfterSwitching(t *testing.T) {
 	code, out, _ := runCLI("log")
 	lines := strings.Split(out, "\n")
 	if code != 0 || len(lines) < 5 ||
-		!strings.HasPrefix(lines[0], "#1  task A  25m total  last ") ||
+		!strings.HasPrefix(lines[0], "#1  task A  25m in last 24h (total 25m)  last ") ||
 		!strings.HasSuffix(lines[1], "] on A") ||
-		!strings.HasPrefix(lines[2], "#2  task B  10m total  last ") || lines[3] != "    (no notes)" {
+		!strings.HasPrefix(lines[2], "#2  task B  10m in last 24h (total 10m)  last ") || lines[3] != "    (no notes)" {
 		t.Fatalf("log: code=%d out=\n%s", code, out)
 	}
-	if code, out, _ := runCLI("log", "90m"); code != 0 || !strings.HasPrefix(out, "#1  task A") || strings.Contains(out, "task B") {
+	if code, out, _ := runCLI("log", "90m"); code != 0 || !strings.HasPrefix(out, "#1  task A  15m in last 90m (total 25m)  last ") || strings.Contains(out, "task B") {
 		t.Fatalf("log 90m should list only the task with a recent window, got:\n%s", out)
 	}
 	if code, out, _ := runCLI("status"); code != 0 ||
